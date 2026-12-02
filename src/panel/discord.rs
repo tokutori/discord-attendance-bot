@@ -1,7 +1,7 @@
 use poise::serenity_prelude as serenity;
 
 use super::{
-    manage::{Transport, TransportError},
+    manage::{MessageSummary, Transport, TransportError},
     store::{Action, Location, Request},
 };
 use crate::Data;
@@ -75,6 +75,38 @@ impl Transport for DiscordTransport<'_> {
             .await
             .map_err(transport_error)
     }
+
+    async fn messages_before(
+        &mut self,
+        channel_id: i64,
+        before_message_id: i64,
+        limit: u8,
+    ) -> Result<Vec<MessageSummary>, TransportError> {
+        let before = u64::try_from(before_message_id).map_err(|_| TransportError::Failed)?;
+        if before == 0 || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let messages = serenity::ChannelId::new(channel_id as u64)
+            .messages(
+                self.0,
+                serenity::GetMessages::new()
+                    .before(serenity::MessageId::new(before))
+                    .limit(limit),
+            )
+            .await
+            .map_err(transport_error)?;
+        messages
+            .iter()
+            .map(|message| {
+                Ok(MessageSummary {
+                    id: i64::try_from(message.id.get()).map_err(|_| TransportError::Failed)?,
+                    author_id: i64::try_from(message.author.id.get())
+                        .map_err(|_| TransportError::Failed)?,
+                    pinned: message.pinned,
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -144,9 +176,12 @@ pub(super) fn check_permissions(
             || p.contains(serenity::Permissions::ADMINISTRATOR)),
         "サーバー管理権限が必要である"
     );
+    // READ_MESSAGE_HISTORY is required for the daily scan that deletes this
+    // bot's previous-day messages from the panel channel.
     let required = serenity::Permissions::VIEW_CHANNEL
         | serenity::Permissions::SEND_MESSAGES
-        | serenity::Permissions::EMBED_LINKS;
+        | serenity::Permissions::EMBED_LINKS
+        | serenity::Permissions::READ_MESSAGE_HISTORY;
     anyhow::ensure!(
         bot.is_some_and(
             |p| p.contains(required) || p.contains(serenity::Permissions::ADMINISTRATOR)

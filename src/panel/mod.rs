@@ -1,4 +1,5 @@
 mod discord;
+pub mod housekeeping;
 mod manage;
 pub(crate) mod store;
 
@@ -67,6 +68,75 @@ pub async fn panel(ctx: Context<'_>) -> Result<(), Error> {
     )
     .await?;
     Ok(())
+}
+
+/// Pure trigger rule for keeping the panel at the bottom: a message moves
+/// the panel only when it lands in the panel channel after the current
+/// panel message. Messages at or before the panel (including the panel
+/// itself, and triggers already overtaken by a relocation) change nothing.
+pub fn should_relocate(
+    panel: store::Location,
+    guild_id: Option<u64>,
+    channel_id: u64,
+    message_id: u64,
+    data_guild_id: u64,
+) -> bool {
+    guild_id == Some(data_guild_id)
+        && i64::try_from(channel_id).is_ok_and(|id| id == panel.channel_id)
+        && i64::try_from(message_id).is_ok_and(|id| id > panel.message_id)
+}
+
+/// Runs for every new message. When a message lands below the panel in the
+/// panel channel, the panel is reposted so it stays the bottom message.
+pub async fn handle_message(ctx: &serenity::Context, event: &serenity::FullEvent, data: &Data) {
+    let serenity::FullEvent::Message { new_message } = event else {
+        return;
+    };
+    let Ok(guild) = i64::try_from(data.guild_id) else {
+        return;
+    };
+    let Ok(Some(panel)) = store::location(&data.database, guild).await else {
+        return;
+    };
+    if !should_relocate(
+        panel,
+        new_message.guild_id.map(|id| id.get()),
+        new_message.channel_id.get(),
+        new_message.id.get(),
+        data.guild_id,
+    ) {
+        return;
+    }
+    let _guard = data.panel_management.lock().await;
+    // Re-read under the lock: a relocation or reinstallation may already
+    // have moved the panel past this trigger message.
+    let Ok(Some(panel)) = store::location(&data.database, guild).await else {
+        return;
+    };
+    if !should_relocate(
+        panel,
+        new_message.guild_id.map(|id| id.get()),
+        new_message.channel_id.get(),
+        new_message.id.get(),
+        data.guild_id,
+    ) {
+        return;
+    }
+    let mut transport = discord::DiscordTransport(ctx);
+    match manage::relocate(&data.database, guild, &mut transport).await {
+        Ok(Some(managed)) if !managed.enabled || !managed.old_disabled => {
+            tracing::warn!(
+                guild_id = data.guild_id,
+                enabled = managed.enabled,
+                old_disabled = managed.old_disabled,
+                "panel moved to the bottom but cleanup of the old panel was incomplete"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::error!(%error, guild_id = data.guild_id, "failed to move the panel to the bottom");
+        }
+    }
 }
 
 /// Runs for every component interaction, including messages posted before restart.
