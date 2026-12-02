@@ -1,13 +1,13 @@
 use chrono::Utc;
-use poise::CreateReply;
+use poise::{CreateReply, serenity_prelude as serenity};
 
-use crate::{Context, Error, presentation, repository, text};
+use crate::{Context, Error, presentation, profile_csv, repository, text};
 
 /// 帳票に使う本人の情報を設定する。
 #[poise::command(
     slash_command,
     rename = "attendanceexport",
-    subcommands("userconfig", "clearuserconfig", "help"),
+    subcommands("userconfig", "clearuserconfig", "importprofiles", "help"),
     subcommand_required
 )]
 pub async fn attendanceexport(_: Context<'_>) -> Result<(), Error> {
@@ -49,11 +49,12 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// CSV・PDFと活動中名簿に使用する本人の代・本名・役割・読み仮名を設定する。
+/// CSV・PDFと活動中名簿に使用する本人の代・学年・本名・役割・読み仮名を設定する。
 #[poise::command(slash_command, guild_only)]
 pub async fn userconfig(
     ctx: Context<'_>,
     #[description = "所属する代（整数）"] generation: Option<i64>,
+    #[description = "学年（1から12の整数）"] school_year: Option<i64>,
     #[description = "CSV・PDFに表示する本名"]
     #[max_length = 100]
     real_name: Option<String>,
@@ -84,6 +85,18 @@ pub async fn userconfig(
         .await?;
         return Ok(());
     }
+    if school_year.is_some_and(|year| !(1..=12).contains(&year)) {
+        ctx.send(
+            CreateReply::default()
+                .embed(presentation::error_embed(
+                    "ユーザー設定を確認してください",
+                    "学年は1から12の整数で指定してほしい。",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     let normalized_name_reading = match name_reading.map(text::normalize_name_reading) {
         Some(Ok(value)) => Some(value),
         Some(Err(error)) => {
@@ -102,6 +115,7 @@ pub async fn userconfig(
     };
 
     let has_update = generation.is_some()
+        || school_year.is_some()
         || real_name.is_some()
         || role.is_some()
         || normalized_name_reading.is_some();
@@ -113,6 +127,7 @@ pub async fn userconfig(
                 user_id,
                 repository::UserProfileUpdate {
                     generation,
+                    school_year,
                     real_name,
                     role,
                     name_reading: normalized_name_reading.as_deref(),
@@ -144,6 +159,109 @@ pub async fn userconfig(
             "response sent but failed to acknowledge automatic-end notice"
         );
     }
+    Ok(())
+}
+
+/// 名前・Discord ID・学年を紐付けるCSVを一括で読み込み、プロフィールへ登録する。
+#[poise::command(slash_command, guild_only)]
+pub async fn importprofiles(
+    ctx: Context<'_>,
+    #[description = "名前,Discord ID,学年の列を持つUTF-8のCSVファイル"] file: serenity::Attachment,
+) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+    let guild_id =
+        crate::config::require_guild(ctx.data().guild_id, ctx.guild_id().map(|guild| guild.get()))?;
+    // Registration writes other members' profiles, so require MANAGE_GUILD
+    // from the interaction payload, as the panel command does.
+    let poise::Context::Application(application) = ctx else {
+        anyhow::bail!("Slash Commandで実行してほしい");
+    };
+    let permissions = application
+        .interaction
+        .member
+        .as_ref()
+        .and_then(|member| member.permissions);
+    if !permissions.is_some_and(|p| {
+        p.contains(serenity::Permissions::MANAGE_GUILD)
+            || p.contains(serenity::Permissions::ADMINISTRATOR)
+    }) {
+        ctx.send(
+            CreateReply::default()
+                .embed(presentation::error_embed(
+                    "権限が不足している",
+                    "CSVの一括登録にはサーバー管理権限が必要である。",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if file.size > 1_000_000 {
+        ctx.send(
+            CreateReply::default()
+                .embed(presentation::error_embed(
+                    "CSVを確認してください",
+                    "CSVファイルが大きすぎる（上限1 MB）。",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let bytes = file.download().await?;
+    let parsed = match profile_csv::parse_profile_csv(&bytes) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            ctx.send(
+                CreateReply::default()
+                    .embed(presentation::error_embed("CSVを確認してください", &message))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let now = Utc::now().timestamp();
+    let mut registered = 0_usize;
+    for row in &parsed.rows {
+        repository::upsert_user_profile(
+            &ctx.data().database,
+            guild_id,
+            row.user_id,
+            repository::UserProfileUpdate {
+                generation: None,
+                school_year: Some(row.school_year),
+                real_name: Some(&row.real_name),
+                role: None,
+                name_reading: None,
+            },
+            now,
+        )
+        .await?;
+        registered += 1;
+    }
+    let mut message = format!(
+        "{}件のプロフィールを登録した。本名と学年だけを更新し、代・役割・名前の読みは変更していない。",
+        registered
+    );
+    if !parsed.errors.is_empty() {
+        message.push_str(&format!(
+            "\n{}件の行は登録していない。",
+            parsed.errors.len()
+        ));
+        for error in parsed.errors.iter().take(10) {
+            message.push_str(&format!("\n{}行目: {}", error.line, error.message));
+        }
+        if parsed.errors.len() > 10 {
+            message.push_str(&format!("\n他{}件", parsed.errors.len() - 10));
+        }
+    }
+    ctx.send(
+        CreateReply::default()
+            .embed(presentation::response_embed("CSV一括登録", message))
+            .ephemeral(true),
+    )
+    .await?;
     Ok(())
 }
 

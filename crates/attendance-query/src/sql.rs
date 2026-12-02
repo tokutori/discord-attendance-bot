@@ -26,7 +26,7 @@ pub async fn active_attendance_members(
 ) -> Result<Vec<ActiveAttendanceMember>, sqlx::Error> {
     sqlx::query_as(
         "SELECT sessions.user_id, sessions.display_name,
-                profiles.generation, profiles.real_name, profiles.role, profiles.name_reading
+                profiles.generation, profiles.school_year, profiles.real_name, profiles.role, profiles.name_reading
          FROM attendance_sessions sessions
          LEFT JOIN attendance_user_profiles profiles
            ON profiles.guild_id = sessions.guild_id AND profiles.user_id = sessions.user_id
@@ -102,7 +102,7 @@ pub async fn get_user_profile(
     user_id: i64,
 ) -> Result<Option<UserProfile>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT guild_id, user_id, generation, real_name, role, name_reading, updated_at
+        "SELECT guild_id, user_id, generation, school_year, real_name, role, name_reading, updated_at
          FROM attendance_user_profiles
          WHERE guild_id = ? AND user_id = ?",
     )
@@ -117,7 +117,7 @@ pub async fn user_profiles_for_export(
     guild_id: i64,
 ) -> Result<Vec<UserProfile>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT guild_id, user_id, generation, real_name, role, name_reading, updated_at
+        "SELECT guild_id, user_id, generation, school_year, real_name, role, name_reading, updated_at
          FROM attendance_user_profiles
          WHERE guild_id = ?
          ORDER BY generation, real_name, user_id",

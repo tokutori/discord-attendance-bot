@@ -113,6 +113,9 @@ fn user_info_parts(row: &ExportRow, identity_mode: IdentityMode) -> Vec<String> 
     if let Some(generation) = row.generation {
         parts.push(format!("{generation}代"));
     }
+    if let Some(school_year) = row.school_year {
+        parts.push(format!("{school_year}年"));
+    }
     parts.push(identity_mode.name(row).to_owned());
     if identity_mode == IdentityMode::WithDiscordName {
         parts.push(format!("Discord: {}", row.display_name));
@@ -473,6 +476,7 @@ mod tests {
             user_id: 9_876_543_210,
             display_name: "Discord表示名".into(),
             generation: Some(17),
+            school_year: Some(2),
             real_name: Some(real_name.into()),
             role: Some(role.into()),
             name_reading: Some("やまだたろう".into()),
@@ -486,7 +490,7 @@ mod tests {
         assert!(layout.line_height * layout.lines.len() as f32 <= 8.0 - 1.2);
         assert_eq!(
             layout.lines.concat(),
-            format!("17代{real_name}Discord: Discord表示名（{role}）")
+            format!("17代2年{real_name}Discord: Discord表示名（{role}）")
         );
         assert!(!layout.lines.iter().any(|line| line.contains('…')));
         assert!(!layout.lines.iter().any(|line| line.contains("9876543210")));
@@ -504,6 +508,7 @@ mod tests {
             user_id: 1,
             display_name: "Discord表示名".into(),
             generation: None,
+            school_year: None,
             real_name: None,
             role: None,
             name_reading: None,

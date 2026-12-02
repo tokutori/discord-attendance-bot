@@ -12,19 +12,21 @@ pub async fn upsert_user_profile(
 ) -> Result<UserProfile, sqlx::Error> {
     sqlx::query_as(
         "INSERT INTO attendance_user_profiles (
-            guild_id, user_id, generation, real_name, role, name_reading, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            guild_id, user_id, generation, school_year, real_name, role, name_reading, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (guild_id, user_id) DO UPDATE SET
             generation = COALESCE(excluded.generation, attendance_user_profiles.generation),
+            school_year = COALESCE(excluded.school_year, attendance_user_profiles.school_year),
             real_name = COALESCE(excluded.real_name, attendance_user_profiles.real_name),
             role = COALESCE(excluded.role, attendance_user_profiles.role),
             name_reading = COALESCE(excluded.name_reading, attendance_user_profiles.name_reading),
             updated_at = excluded.updated_at
-         RETURNING guild_id, user_id, generation, real_name, role, name_reading, updated_at",
+         RETURNING guild_id, user_id, generation, school_year, real_name, role, name_reading, updated_at",
     )
     .bind(guild_id)
     .bind(user_id)
     .bind(update.generation)
+    .bind(update.school_year)
     .bind(update.real_name)
     .bind(update.role)
     .bind(update.name_reading)
@@ -76,6 +78,7 @@ mod tests {
             2,
             UserProfileUpdate {
                 generation: Some(5),
+                school_year: Some(2),
                 real_name: Some("山田太郎"),
                 role: Some("代表"),
                 name_reading: Some("やまだたろう"),
@@ -85,6 +88,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(created.generation, Some(5));
+        assert_eq!(created.school_year, Some(2));
         assert_eq!(created.real_name.as_deref(), Some("山田太郎"));
         assert_eq!(created.name_reading.as_deref(), Some("やまだたろう"));
 
@@ -94,6 +98,7 @@ mod tests {
             2,
             UserProfileUpdate {
                 generation: None,
+                school_year: None,
                 real_name: None,
                 role: Some("設計班"),
                 name_reading: None,
@@ -103,6 +108,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(updated.generation, Some(5));
+        assert_eq!(updated.school_year, Some(2));
         assert_eq!(updated.real_name.as_deref(), Some("山田太郎"));
         assert_eq!(updated.role.as_deref(), Some("設計班"));
         assert_eq!(updated.name_reading.as_deref(), Some("やまだたろう"));

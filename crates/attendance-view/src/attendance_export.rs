@@ -34,6 +34,7 @@ pub struct ExportRow {
     pub user_id: i64,
     pub display_name: String,
     pub generation: Option<i64>,
+    pub school_year: Option<i64>,
     pub real_name: Option<String>,
     pub role: Option<String>,
     pub name_reading: Option<String>,
@@ -51,6 +52,9 @@ impl ExportRow {
         if let Some(generation) = self.generation {
             parts.push(format!("{generation}代"));
         }
+        if let Some(school_year) = self.school_year {
+            parts.push(format!("{school_year}年"));
+        }
         parts.push(self.export_name().to_owned());
         if let Some(role) = self.role.as_deref() {
             parts.push(format!("（{role}）"));
@@ -63,6 +67,7 @@ fn member_order_key(row: &ExportRow) -> MemberOrderKey<'_> {
     MemberOrderKey {
         user_id: row.user_id,
         generation: row.generation,
+        school_year: row.school_year,
         real_name: row.real_name.as_deref(),
         role: row.role.as_deref(),
         name_reading: row.name_reading.as_deref(),
@@ -90,9 +95,9 @@ impl MonthlyExport {
     pub fn csv_column_count(&self, identity_mode: IdentityMode) -> usize {
         self.dates.len()
             + if identity_mode == IdentityMode::WithDiscordName {
-                5
+                6
             } else {
-                4
+                5
             }
     }
 }
@@ -160,6 +165,7 @@ fn build_monthly_export_in(
                 user_id: session.user_id,
                 display_name: session.display_name.clone(),
                 generation: profile.and_then(|value| value.generation),
+                school_year: profile.and_then(|value| value.school_year),
                 real_name: profile.and_then(|value| value.real_name.clone()),
                 role: profile.and_then(|value| value.role.clone()),
                 name_reading: profile.and_then(|value| value.name_reading.clone()),
@@ -255,7 +261,7 @@ fn encode_csv_cell(value: &str) -> String {
 
 pub fn to_csv(export: &MonthlyExport, identity_mode: IdentityMode) -> Vec<u8> {
     let mut output = String::from("\u{feff}");
-    output.push_str("代,本名,役割");
+    output.push_str("代,学年,本名,役割");
     if identity_mode == IdentityMode::WithDiscordName {
         output.push_str(",Discord表示名");
     }
@@ -267,6 +273,12 @@ pub fn to_csv(export: &MonthlyExport, identity_mode: IdentityMode) -> Vec<u8> {
     for row in &export.rows {
         output.push_str(
             &row.generation
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+        );
+        output.push(',');
+        output.push_str(
+            &row.school_year
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
         );
@@ -338,6 +350,7 @@ mod tests {
             guild_id: 1,
             user_id,
             generation,
+            school_year: Some(2),
             real_name: real_name.map(str::to_owned),
             role: role.map(str::to_owned),
             name_reading: name_reading.map(str::to_owned),
@@ -378,16 +391,16 @@ mod tests {
         .unwrap();
         assert_eq!(export.row_count(), 1);
         assert_eq!(export.pdf_column_count(), 33);
-        assert_eq!(export.csv_column_count(IdentityMode::WithDiscordName), 36);
-        assert_eq!(export.csv_column_count(IdentityMode::RealNameOnly), 35);
+        assert_eq!(export.csv_column_count(IdentityMode::WithDiscordName), 37);
+        assert_eq!(export.csv_column_count(IdentityMode::RealNameOnly), 36);
         assert_eq!(export.rows[0].daily_seconds[0], 90 * 60);
         let csv = String::from_utf8(to_csv(&export, IdentityMode::WithDiscordName)).unwrap();
-        assert!(csv.contains("5,山田太郎,代表,山田"));
+        assert!(csv.contains("5,2,山田太郎,代表,山田"));
         assert!(csv.contains(",0:00"));
 
         let real_name_only =
             String::from_utf8(to_csv(&export, IdentityMode::RealNameOnly)).unwrap();
-        assert!(real_name_only.starts_with("\u{feff}代,本名,役割,1日"));
+        assert!(real_name_only.starts_with("\u{feff}代,学年,本名,役割,1日"));
         assert!(!real_name_only.contains("Discord表示名"));
     }
 
@@ -452,6 +465,7 @@ mod tests {
                 user_id: 1,
                 display_name: "\u{0007}@discord".into(),
                 generation: Some(5),
+                school_year: None,
                 real_name: Some(" \t=SUM(1,2)".into()),
                 role: Some("\n+代表".into()),
                 name_reading: Some("やまだたろう".into()),
@@ -604,6 +618,7 @@ mod tests {
                 user_id: 1,
                 display_name: "山田".into(),
                 generation: Some(5),
+                school_year: Some(2),
                 real_name: Some("山田太郎".into()),
                 role: Some("代表".into()),
                 name_reading: Some("やまだたろう".into()),
