@@ -6,7 +6,7 @@ use printpdf::{
     Point, Pt, TextItem,
 };
 
-use super::{ExportRow, IdentityMode, MonthlyExport, format_cell_duration};
+use super::{ExportRow, IdentityMode, MonthlyExport, ReportHeader, format_cell_duration};
 
 pub(super) fn pdf_font_path() -> anyhow::Result<PathBuf> {
     if let Ok(path) = env::var("ATTENDANCE_PDF_FONT_PATH") {
@@ -115,6 +115,9 @@ fn user_info_parts(row: &ExportRow, identity_mode: IdentityMode) -> Vec<String> 
     }
     if let Some(school_year) = row.school_year {
         parts.push(format!("{school_year}年"));
+    }
+    if let Some(department_course) = row.department_course.as_deref() {
+        parts.push(department_course.to_owned());
     }
     parts.push(identity_mode.name(row).to_owned());
     if identity_mode == IdentityMode::WithDiscordName {
@@ -312,13 +315,17 @@ fn add_pdf_table(
     }
 }
 
-pub fn to_pdf(export: &MonthlyExport, identity_mode: IdentityMode) -> anyhow::Result<Vec<u8>> {
+pub fn to_pdf(
+    export: &MonthlyExport,
+    identity_mode: IdentityMode,
+    header: &ReportHeader,
+) -> anyhow::Result<Vec<u8>> {
     let font_path = pdf_font_path()?;
     let font_bytes = std::fs::read(&font_path)
         .map_err(|error| anyhow::anyhow!("PDFフォントを読み込めない: {error}"))?;
     let parsed_font = ParsedFont::from_bytes(&font_bytes, 0, &mut Vec::new())
         .ok_or_else(|| anyhow::anyhow!("PDFフォントを解析できない"))?;
-    render_pdf(export, identity_mode, parsed_font)
+    render_pdf(export, identity_mode, header, parsed_font)
 }
 
 fn validate_text_glyphs(font: &ParsedFont, ops: &[Op]) -> anyhow::Result<()> {
@@ -344,6 +351,7 @@ fn validate_text_glyphs(font: &ParsedFont, ops: &[Op]) -> anyhow::Result<()> {
 fn render_pdf(
     export: &MonthlyExport,
     identity_mode: IdentityMode,
+    header: &ReportHeader,
     parsed_font: ParsedFont,
 ) -> anyhow::Result<Vec<u8>> {
     let title = format!(
@@ -363,18 +371,43 @@ fn render_pdf(
     let mut pages = Vec::with_capacity(row_chunks.len());
     for (page_index, rows) in row_chunks.into_iter().enumerate() {
         let mut ops = Vec::new();
-        add_pdf_text(
-            &mut ops,
-            &font,
-            format!(
-                "活動時間集計 {}-{:02}",
-                export.year_month.year, export.year_month.month
-            ),
-            8.0,
-            201.0,
-            10.0,
-        );
-        let mut notice_y = 195.0_f32;
+        let first_page = page_index == 0;
+        if first_page {
+            // Report header block: academic-year title, then project,
+            // reporter and TA confirmation lines.
+            add_pdf_text(
+                &mut ops,
+                &font,
+                header.title(export.year_month),
+                8.0,
+                201.0,
+                13.0,
+            );
+            add_pdf_text(&mut ops, &font, header.project_line(), 8.0, 194.0, 8.5);
+            add_pdf_text(&mut ops, &font, header.reporter_line(), 150.0, 194.0, 8.5);
+            add_pdf_text(&mut ops, &font, header.ta_line(), 208.0, 194.0, 8.5);
+        } else {
+            add_pdf_text(
+                &mut ops,
+                &font,
+                format!(
+                    "活動時間集計 {}-{:02}",
+                    export.year_month.year, export.year_month.month
+                ),
+                8.0,
+                201.0,
+                10.0,
+            );
+            add_pdf_text(
+                &mut ops,
+                &font,
+                format!("続き ({})", page_index + 1),
+                260.0,
+                201.0,
+                5.0,
+            );
+        }
+        let mut notice_y = if first_page { 187.0 } else { 195.0 };
         for notice in &export.notices {
             add_pdf_text(
                 &mut ops,
@@ -386,17 +419,8 @@ fn render_pdf(
             );
             notice_y -= 5.0;
         }
-        if page_index > 0 {
-            add_pdf_text(
-                &mut ops,
-                &font,
-                format!("続き ({})", page_index + 1),
-                260.0,
-                201.0,
-                5.0,
-            );
-        }
-        add_pdf_table(&mut ops, export, rows, &font, 185.0, identity_mode);
+        let table_top = if first_page { 178.0 } else { 185.0 };
+        add_pdf_table(&mut ops, export, rows, &font, table_top, identity_mode);
         // Check the actual rendered text, including headings, names and notes.
         // Never report a successful attachment whose text becomes .notdef boxes.
         validate_text_glyphs(&parsed_font, &ops)?;
@@ -461,10 +485,11 @@ mod tests {
         let error = render_pdf(
             &export,
             IdentityMode::WithDiscordName,
+            &ReportHeader::default(),
             test_font("0123456789-"),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("U+6D3B"));
+        assert!(error.to_string().contains("PDFフォントに必要な字形がない"));
     }
 
     #[test]
@@ -477,6 +502,7 @@ mod tests {
             display_name: "Discord表示名".into(),
             generation: Some(17),
             school_year: Some(2),
+            department_course: None,
             real_name: Some(real_name.into()),
             role: Some(role.into()),
             name_reading: Some("やまだたろう".into()),
@@ -509,6 +535,7 @@ mod tests {
             display_name: "Discord表示名".into(),
             generation: None,
             school_year: None,
+            department_course: None,
             real_name: None,
             role: None,
             name_reading: None,

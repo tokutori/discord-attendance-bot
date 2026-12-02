@@ -55,6 +55,9 @@ pub async fn userconfig(
     ctx: Context<'_>,
     #[description = "所属する代（整数）"] generation: Option<i64>,
     #[description = "学年（1から12の整数）"] school_year: Option<i64>,
+    #[description = "学科・コース"]
+    #[max_length = 100]
+    department_course: Option<String>,
     #[description = "CSV・PDFに表示する本名"]
     #[max_length = 100]
     real_name: Option<String>,
@@ -67,10 +70,12 @@ pub async fn userconfig(
 ) -> Result<(), Error> {
     ctx.defer_ephemeral().await?;
     let (guild_id, user_id) = ids(ctx)?;
+    let department_course = department_course.as_deref().map(str::trim);
     let real_name = real_name.as_deref().map(str::trim);
     let role = role.as_deref().map(str::trim);
     let name_reading = name_reading.as_deref().map(str::trim);
-    if real_name.is_some_and(str::is_empty)
+    if department_course.is_some_and(str::is_empty)
+        || real_name.is_some_and(str::is_empty)
         || role.is_some_and(str::is_empty)
         || name_reading.is_some_and(str::is_empty)
     {
@@ -116,6 +121,7 @@ pub async fn userconfig(
 
     let has_update = generation.is_some()
         || school_year.is_some()
+        || department_course.is_some()
         || real_name.is_some()
         || role.is_some()
         || normalized_name_reading.is_some();
@@ -128,6 +134,7 @@ pub async fn userconfig(
                 repository::UserProfileUpdate {
                     generation,
                     school_year,
+                    department_course,
                     real_name,
                     role,
                     name_reading: normalized_name_reading.as_deref(),
@@ -166,7 +173,7 @@ pub async fn userconfig(
 #[poise::command(slash_command, guild_only)]
 pub async fn importprofiles(
     ctx: Context<'_>,
-    #[description = "名前,Discord ID,学年の列を持つUTF-8のCSVファイル"] file: serenity::Attachment,
+    #[description = "名前,Discord ID,学年の列（学科・コースは任意）を持つUTF-8のCSVファイル"] file: serenity::Attachment,
 ) -> Result<(), Error> {
     ctx.defer_ephemeral().await?;
     let guild_id =
@@ -231,6 +238,7 @@ pub async fn importprofiles(
             repository::UserProfileUpdate {
                 generation: None,
                 school_year: Some(row.school_year),
+                department_course: row.department_course.as_deref(),
                 real_name: Some(&row.real_name),
                 role: None,
                 name_reading: None,
@@ -241,7 +249,7 @@ pub async fn importprofiles(
         registered += 1;
     }
     let mut message = format!(
-        "{}件のプロフィールを登録した。本名と学年だけを更新し、代・役割・名前の読みは変更していない。",
+        "{}件のプロフィールを登録した。本名・学年・学科・コース（列がある場合）を更新し、代・役割・名前の読みは変更していない。",
         registered
     );
     if !parsed.errors.is_empty() {
@@ -272,7 +280,7 @@ pub async fn clearuserconfig(ctx: Context<'_>) -> Result<(), Error> {
     let (guild_id, user_id) = ids(ctx)?;
     let deleted = repository::delete_user_profile(&ctx.data().database, guild_id, user_id).await?;
     let description = if deleted {
-        "代・本名・役割・名前の読みをすべて削除した。活動記録は変更していない。"
+        "代・学年・学科・コース・本名・役割・名前の読みをすべて削除した。活動記録は変更していない。"
     } else {
         "削除するユーザー設定はなかった。活動記録は変更していない。"
     };

@@ -11,6 +11,7 @@ pub struct ProfileCsvRow {
     pub user_id: i64,
     pub real_name: String,
     pub school_year: i64,
+    pub department_course: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,15 @@ const ID_HEADERS: &[&str] = &[
     "id",
 ];
 const YEAR_HEADERS: &[&str] = &["学年", "school_year", "schoolyear", "年"];
+const DEPARTMENT_HEADERS: &[&str] = &[
+    "学科・コース",
+    "学科コース",
+    "学科",
+    "コース",
+    "department_course",
+    "department",
+    "course",
+];
 
 fn normalize_header(cell: &str) -> String {
     cell.trim()
@@ -151,6 +161,8 @@ pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
         .ok_or_else(|| "Discord IDの列（Discord ID／discord_id）が見つからない".to_string())?;
     let year_column = find_column(&headers, YEAR_HEADERS)
         .ok_or_else(|| "学年の列（学年／school_year）が見つからない".to_string())?;
+    // Department/course is optional so CSVs created before it existed keep working.
+    let department_column = find_column(&headers, DEPARTMENT_HEADERS);
 
     let mut parsed = ParsedProfileCsv::default();
     let mut seen: Vec<i64> = Vec::new();
@@ -182,11 +194,19 @@ pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
             fail(&mut parsed, "学年は1から12の整数で指定してほしい");
             continue;
         };
+        let department_course = department_column
+            .map(cell)
+            .filter(|value| !value.is_empty());
+        if department_course.is_some_and(|value| value.chars().count() > 100) {
+            fail(&mut parsed, "学科・コースが100文字を超えている");
+            continue;
+        }
         seen.push(user_id);
         parsed.rows.push(ProfileCsvRow {
             user_id,
             real_name: real_name.to_owned(),
             school_year,
+            department_course: department_course.map(str::to_owned),
         });
     }
     Ok(parsed)
@@ -208,11 +228,13 @@ mod tests {
                     user_id: 123456789012345678,
                     real_name: "山田,太郎".into(),
                     school_year: 2,
+                    department_course: None,
                 },
                 ProfileCsvRow {
                     user_id: 234567890123456789,
                     real_name: "佐藤花子".into(),
                     school_year: 3,
+                    department_course: None,
                 },
             ]
         );
@@ -239,6 +261,18 @@ mod tests {
         assert_eq!(parsed.rows[0].real_name, "鈴木一郎");
         let lines: Vec<usize> = parsed.errors.iter().map(|error| error.line).collect();
         assert_eq!(lines, [2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn department_course_column_is_optional_and_parsed_when_present() {
+        let csv = "名前,Discord ID,学年,学科・コース\n山田太郎,111,2,理工学部 機械科学コース\n佐藤花子,222,3,\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert!(parsed.errors.is_empty());
+        assert_eq!(
+            parsed.rows[0].department_course.as_deref(),
+            Some("理工学部 機械科学コース")
+        );
+        assert_eq!(parsed.rows[1].department_course, None);
     }
 
     #[test]

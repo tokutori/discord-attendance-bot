@@ -178,6 +178,7 @@ CREATE TABLE attendance_user_profiles (
     user_id INTEGER NOT NULL,
     generation INTEGER,
     school_year INTEGER,
+    department_course TEXT,
     real_name TEXT,
     role TEXT,
     name_reading TEXT,
@@ -185,6 +186,7 @@ CREATE TABLE attendance_user_profiles (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (guild_id, user_id),
     CHECK (school_year IS NULL OR school_year BETWEEN 1 AND 12),
+    CHECK (department_course IS NULL OR length(department_course) BETWEEN 1 AND 100),
     CHECK (real_name IS NULL OR length(real_name) BETWEEN 1 AND 100),
     CHECK (role IS NULL OR length(role) BETWEEN 1 AND 100),
     CHECK (name_reading IS NULL OR length(name_reading) BETWEEN 1 AND 100)

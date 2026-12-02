@@ -52,15 +52,15 @@ pub fn auto_end_notice_text(notice: &AutoEndNotice) -> String {
 pub fn export_help_embed() -> serenity::CreateEmbed {
     serenity::CreateEmbed::new()
         .title("活動時間エクスポート ヘルプ")
-        .description("月単位の活動時間を、Discord表示名あり・本名のみのCSV/PDFで出力する。format:csv はCSV2個のみ、既定の all はPDF2個も出力する。各ファイルを別メッセージで送り、PDF失敗時もCSVを取得できる。month は必須。通常は preview で本人だけに送信する。")
+        .description("月単位の活動時間を、Discord表示名あり・本名のみのCSV/PDF/Excelで出力する。format:csv はCSV2個のみ、format:excel はExcel2個のみ、既定の all はPDF2個とExcel2個も出力する。各ファイルを別メッセージで送り、PDF失敗時もCSVを取得できる。month は必須。通常は preview で本人だけに送信する。")
         .field(
             "使い方",
-            "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public] [format:all|csv]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [real_name] [role] [name_reading]`\n代・学年・本名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport clearuserconfig`\n代・学年・本名・役割・名前の読みをすべて解除する。\n\n`/attendanceview help`\nこのヘルプを表示する。",
+            "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public] [format:all|csv|excel]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [department_course] [real_name] [role] [name_reading]`\n代・学年・学科・コース・本名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport clearuserconfig`\n代・学年・学科・コース・本名・役割・名前の読みをすべて解除する。\n\n`/attendanceview help`\nこのヘルプを表示する。",
             false,
         )
         .field(
             "出力内容",
-            "4ファイルとも活動中名簿と同じく、役割 → 代 → 名前の読み順に並べる。Discord表示名あり版は本名未設定時にDiscord表示名を使用し、本名のみ版は「未設定」と表示する。活動時間があるセルは `時間:分` 形式。PDFの0時間セルは空欄、CSVの0時間セルは `0:00` と表示する。",
+            "6ファイルとも活動中名簿と同じく、役割 → 代 → 名前の読み順に並べる。Discord表示名あり版は本名未設定時にDiscord表示名を使用し、本名のみ版は「未設定」と表示する。活動時間があるセルは `時間:分` 形式。PDFの0時間セルは空欄、CSVの0時間セルは `0:00` と表示する。Excelの時間セルは合計計算ができる数値で、0時間も `0:00` と表示する。",
             false,
         )
         .field(
@@ -93,6 +93,9 @@ pub fn user_profile_embed(profile: Option<&UserProfile>, updated: bool) -> seren
         .and_then(|value| value.school_year)
         .map(|value| format!("{value}年"))
         .unwrap_or_else(|| "未設定".into());
+    let department_course = profile
+        .and_then(|value| value.department_course.as_deref())
+        .unwrap_or("未設定");
     let real_name = profile
         .and_then(|value| value.real_name.as_deref())
         .unwrap_or("未設定");
@@ -107,6 +110,7 @@ pub fn user_profile_embed(profile: Option<&UserProfile>, updated: bool) -> seren
         .description("この設定は月次CSV・PDFと活動中名簿のユーザー情報に使用する。")
         .field("代", generation, true)
         .field("学年", school_year, true)
+        .field("学科・コース", department_course, true)
         .field("本名", real_name, true)
         .field("役割", role, true)
         .field("名前の読み", name_reading, true)

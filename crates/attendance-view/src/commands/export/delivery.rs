@@ -8,6 +8,8 @@ pub(super) enum ExportFormat {
     All,
     #[name = "csv"]
     Csv,
+    #[name = "excel"]
+    Excel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,17 +18,31 @@ pub(super) enum FileKind {
     CsvRealName,
     PdfWithDiscord,
     PdfRealName,
+    ExcelWithDiscord,
+    ExcelRealName,
 }
 
 impl FileKind {
+    pub fn is_csv(self) -> bool {
+        matches!(self, Self::CsvWithDiscord | Self::CsvRealName)
+    }
+
     pub fn is_pdf(self) -> bool {
         matches!(self, Self::PdfWithDiscord | Self::PdfRealName)
     }
 
+    pub fn is_excel(self) -> bool {
+        matches!(self, Self::ExcelWithDiscord | Self::ExcelRealName)
+    }
+
     pub fn identity(self) -> IdentityMode {
         match self {
-            Self::CsvWithDiscord | Self::PdfWithDiscord => IdentityMode::WithDiscordName,
-            Self::CsvRealName | Self::PdfRealName => IdentityMode::RealNameOnly,
+            Self::CsvWithDiscord | Self::PdfWithDiscord | Self::ExcelWithDiscord => {
+                IdentityMode::WithDiscordName
+            }
+            Self::CsvRealName | Self::PdfRealName | Self::ExcelRealName => {
+                IdentityMode::RealNameOnly
+            }
         }
     }
 
@@ -36,6 +52,8 @@ impl FileKind {
             Self::CsvRealName => "real-name-only.csv",
             Self::PdfWithDiscord => "with-discord.pdf",
             Self::PdfRealName => "real-name-only.pdf",
+            Self::ExcelWithDiscord => "with-discord.xlsx",
+            Self::ExcelRealName => "real-name-only.xlsx",
         }
     }
 }
@@ -63,8 +81,9 @@ fn check_size(size: usize, attachment_limit: usize) -> Result<(), Failure> {
     }
 }
 
-/// Generate and send CSVs before even starting PDF generation. Failures affect
-/// only their own file. In particular, CSV-only never invokes the PDF renderer.
+/// Generate and send CSVs before even starting PDF/Excel generation. Failures
+/// affect only their own file. In particular, CSV-only never invokes the PDF
+/// renderer or the Excel writer.
 pub(super) async fn deliver<G, GF, S, SF>(
     format: ExportFormat,
     attachment_limit: usize,
@@ -83,8 +102,15 @@ where
         FileKind::CsvRealName,
         FileKind::PdfWithDiscord,
         FileKind::PdfRealName,
+        FileKind::ExcelWithDiscord,
+        FileKind::ExcelRealName,
     ] {
-        if format == ExportFormat::Csv && kind.is_pdf() {
+        let included = match format {
+            ExportFormat::All => true,
+            ExportFormat::Csv => kind.is_csv(),
+            ExportFormat::Excel => kind.is_excel(),
+        };
+        if !included {
             continue;
         }
         let result = match generate(kind).await {
@@ -130,6 +156,7 @@ mod tests {
             100,
             |kind| async move {
                 assert!(!kind.is_pdf());
+                assert!(!kind.is_excel());
                 Ok(vec![1])
             },
             |_, _| async { Ok(()) },
@@ -137,6 +164,27 @@ mod tests {
         .await;
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|(_, result)| result.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn excel_only_generates_only_excel() {
+        let results = deliver(
+            ExportFormat::Excel,
+            100,
+            |kind| async move {
+                assert!(kind.is_excel());
+                Ok(vec![1])
+            },
+            |_, _| async { Ok(()) },
+        )
+        .await;
+        assert_eq!(
+            results,
+            vec![
+                (FileKind::ExcelWithDiscord, Ok(())),
+                (FileKind::ExcelRealName, Ok(())),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -167,6 +215,8 @@ mod tests {
                 (FileKind::CsvRealName, Ok(())),
                 (FileKind::PdfWithDiscord, Err(Failure::Generation)),
                 (FileKind::PdfRealName, Ok(())),
+                (FileKind::ExcelWithDiscord, Ok(())),
+                (FileKind::ExcelRealName, Ok(())),
             ]
         );
         assert_eq!(
@@ -179,6 +229,10 @@ mod tests {
                 ("generate", FileKind::PdfWithDiscord),
                 ("generate", FileKind::PdfRealName),
                 ("send", FileKind::PdfRealName),
+                ("generate", FileKind::ExcelWithDiscord),
+                ("send", FileKind::ExcelWithDiscord),
+                ("generate", FileKind::ExcelRealName),
+                ("send", FileKind::ExcelRealName),
             ]
         );
     }
@@ -217,6 +271,8 @@ mod tests {
                 (FileKind::CsvRealName, Ok(())),
                 (FileKind::PdfWithDiscord, Err(Failure::AttachmentLimit)),
                 (FileKind::PdfRealName, Ok(())),
+                (FileKind::ExcelWithDiscord, Ok(())),
+                (FileKind::ExcelRealName, Ok(())),
             ]
         );
         assert_eq!(
@@ -224,7 +280,9 @@ mod tests {
             vec![
                 FileKind::CsvWithDiscord,
                 FileKind::CsvRealName,
-                FileKind::PdfRealName
+                FileKind::PdfRealName,
+                FileKind::ExcelWithDiscord,
+                FileKind::ExcelRealName,
             ]
         );
     }
@@ -254,7 +312,7 @@ mod tests {
         .await;
         assert!(results.iter().all(|(_, result)| result.is_ok()));
         let sizes = sizes.lock().unwrap();
-        assert_eq!(*sizes, vec![10, 10, 19_496_920, 19_496_551]);
+        assert_eq!(*sizes, vec![10, 10, 19_496_920, 19_496_551, 10, 10]);
         assert!(sizes.iter().sum::<usize>() > 25 * 1024 * 1024);
         assert!(sizes.iter().all(|size| *size <= FILE_BUDGET));
     }

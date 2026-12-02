@@ -1,4 +1,5 @@
 mod pdf;
+mod xlsx;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -13,6 +14,50 @@ use crate::{
 };
 
 pub use pdf::to_pdf;
+
+/// Header block printed above the table in PDF and Excel reports: the
+/// academic-year title plus project, reporter and TA confirmation lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReportHeader {
+    pub project_name: String,
+    pub reporter: String,
+    pub ta_name: String,
+}
+
+impl ReportHeader {
+    pub fn title(&self, year_month: crate::attendance::YearMonth) -> String {
+        format!("{}活動状況", academic_year_label(year_month))
+    }
+
+    pub fn project_line(&self) -> String {
+        format!("プロジェクト名（{}）", self.project_name)
+    }
+
+    pub fn reporter_line(&self) -> String {
+        format!("記入者　（{}）", self.reporter)
+    }
+
+    pub fn ta_line(&self) -> String {
+        format!("TA氏名・確認印（{}　印）", self.ta_name)
+    }
+}
+
+/// Japanese academic year (April start) in Reiwa form for a target month:
+/// 2026-08 belongs to the 2026 academic year, i.e. 令和8年度.
+pub fn academic_year_label(year_month: crate::attendance::YearMonth) -> String {
+    let academic_year = if year_month.month >= 4 {
+        year_month.year
+    } else {
+        year_month.year - 1
+    };
+    let reiwa = academic_year - 2018;
+    if reiwa == 1 {
+        "令和元年度".into()
+    } else {
+        format!("令和{reiwa}年度")
+    }
+}
+pub use xlsx::to_xlsx;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityMode {
@@ -35,6 +80,7 @@ pub struct ExportRow {
     pub display_name: String,
     pub generation: Option<i64>,
     pub school_year: Option<i64>,
+    pub department_course: Option<String>,
     pub real_name: Option<String>,
     pub role: Option<String>,
     pub name_reading: Option<String>,
@@ -54,6 +100,9 @@ impl ExportRow {
         }
         if let Some(school_year) = self.school_year {
             parts.push(format!("{school_year}年"));
+        }
+        if let Some(department_course) = self.department_course.as_deref() {
+            parts.push(department_course.to_owned());
         }
         parts.push(self.export_name().to_owned());
         if let Some(role) = self.role.as_deref() {
@@ -95,9 +144,9 @@ impl MonthlyExport {
     pub fn csv_column_count(&self, identity_mode: IdentityMode) -> usize {
         self.dates.len()
             + if identity_mode == IdentityMode::WithDiscordName {
-                6
+                7
             } else {
-                5
+                6
             }
     }
 }
@@ -166,6 +215,7 @@ fn build_monthly_export_in(
                 display_name: session.display_name.clone(),
                 generation: profile.and_then(|value| value.generation),
                 school_year: profile.and_then(|value| value.school_year),
+                department_course: profile.and_then(|value| value.department_course.clone()),
                 real_name: profile.and_then(|value| value.real_name.clone()),
                 role: profile.and_then(|value| value.role.clone()),
                 name_reading: profile.and_then(|value| value.name_reading.clone()),
@@ -261,7 +311,7 @@ fn encode_csv_cell(value: &str) -> String {
 
 pub fn to_csv(export: &MonthlyExport, identity_mode: IdentityMode) -> Vec<u8> {
     let mut output = String::from("\u{feff}");
-    output.push_str("代,学年,本名,役割");
+    output.push_str("代,学年,学科・コース,本名,役割");
     if identity_mode == IdentityMode::WithDiscordName {
         output.push_str(",Discord表示名");
     }
@@ -282,6 +332,10 @@ pub fn to_csv(export: &MonthlyExport, identity_mode: IdentityMode) -> Vec<u8> {
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
         );
+        output.push(',');
+        output.push_str(&encode_csv_cell(
+            row.department_course.as_deref().unwrap_or_default(),
+        ));
         output.push(',');
         output.push_str(&encode_csv_cell(identity_mode.name(row)));
         output.push(',');
@@ -329,6 +383,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn academic_year_label_uses_april_start_and_reiwa() {
+        let label = |year, month| academic_year_label(crate::attendance::YearMonth { year, month });
+        assert_eq!(label(2026, 8), "令和8年度");
+        assert_eq!(label(2026, 4), "令和8年度");
+        assert_eq!(label(2027, 3), "令和8年度");
+        assert_eq!(label(2019, 4), "令和元年度");
+        assert_eq!(label(2020, 3), "令和元年度");
+        let header = ReportHeader {
+            project_name: "鳥人間プロジェクト".into(),
+            reporter: "屋宜倫太朗".into(),
+            ta_name: "山田".into(),
+        };
+        assert_eq!(
+            header.title(crate::attendance::YearMonth {
+                year: 2026,
+                month: 8
+            }),
+            "令和8年度活動状況"
+        );
+        assert_eq!(
+            header.project_line(),
+            "プロジェクト名（鳥人間プロジェクト）"
+        );
+        assert_eq!(header.reporter_line(), "記入者　（屋宜倫太朗）");
+        assert_eq!(header.ta_line(), "TA氏名・確認印（山田　印）");
+    }
+
     fn profile(user_id: i64) -> UserProfile {
         profile_with(
             user_id,
@@ -351,6 +433,7 @@ mod tests {
             user_id,
             generation,
             school_year: Some(2),
+            department_course: None,
             real_name: real_name.map(str::to_owned),
             role: role.map(str::to_owned),
             name_reading: name_reading.map(str::to_owned),
@@ -391,16 +474,16 @@ mod tests {
         .unwrap();
         assert_eq!(export.row_count(), 1);
         assert_eq!(export.pdf_column_count(), 33);
-        assert_eq!(export.csv_column_count(IdentityMode::WithDiscordName), 37);
-        assert_eq!(export.csv_column_count(IdentityMode::RealNameOnly), 36);
+        assert_eq!(export.csv_column_count(IdentityMode::WithDiscordName), 38);
+        assert_eq!(export.csv_column_count(IdentityMode::RealNameOnly), 37);
         assert_eq!(export.rows[0].daily_seconds[0], 90 * 60);
         let csv = String::from_utf8(to_csv(&export, IdentityMode::WithDiscordName)).unwrap();
-        assert!(csv.contains("5,2,山田太郎,代表,山田"));
+        assert!(csv.contains("5,2,,山田太郎,代表,山田"));
         assert!(csv.contains(",0:00"));
 
         let real_name_only =
             String::from_utf8(to_csv(&export, IdentityMode::RealNameOnly)).unwrap();
-        assert!(real_name_only.starts_with("\u{feff}代,学年,本名,役割,1日"));
+        assert!(real_name_only.starts_with("\u{feff}代,学年,学科・コース,本名,役割,1日"));
         assert!(!real_name_only.contains("Discord表示名"));
     }
 
@@ -466,6 +549,7 @@ mod tests {
                 display_name: "\u{0007}@discord".into(),
                 generation: Some(5),
                 school_year: None,
+                department_course: None,
                 real_name: Some(" \t=SUM(1,2)".into()),
                 role: Some("\n+代表".into()),
                 name_reading: Some("やまだたろう".into()),
@@ -619,6 +703,7 @@ mod tests {
                 display_name: "山田".into(),
                 generation: Some(5),
                 school_year: Some(2),
+                department_course: None,
                 real_name: Some("山田太郎".into()),
                 role: Some("代表".into()),
                 name_reading: Some("やまだたろう".into()),
@@ -627,7 +712,12 @@ mod tests {
             }],
             notices: vec!["暫定集計".into()],
         };
-        let pdf = to_pdf(&export, IdentityMode::WithDiscordName).unwrap();
+        let pdf = to_pdf(
+            &export,
+            IdentityMode::WithDiscordName,
+            &ReportHeader::default(),
+        )
+        .unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         // Font embedding size is platform-dependent (Windows often selects a
         // multi-megabyte CJK font). Validate the PDF boundary instead of using

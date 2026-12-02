@@ -166,6 +166,7 @@ mod tests {
             display_name: display_name.into(),
             generation,
             school_year: None,
+            department_course: None,
             real_name: real_name.map(str::to_owned),
             role: role.map(str::to_owned),
             name_reading: name_reading.map(str::to_owned),

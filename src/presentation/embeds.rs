@@ -53,6 +53,9 @@ pub fn user_profile_embed(profile: Option<&UserProfile>, updated: bool) -> seren
         .and_then(|value| value.school_year)
         .map(|value| format!("{value}年"))
         .unwrap_or_else(|| "未設定".into());
+    let department_course = profile
+        .and_then(|value| value.department_course.as_deref())
+        .unwrap_or("未設定");
     let real_name = profile
         .and_then(|value| value.real_name.as_deref())
         .unwrap_or("未設定");
@@ -67,6 +70,7 @@ pub fn user_profile_embed(profile: Option<&UserProfile>, updated: bool) -> seren
         .description("この設定は月次CSV・PDFと活動中名簿のユーザー情報に使用する。")
         .field("代", generation, true)
         .field("学年", school_year, true)
+        .field("学科・コース", department_course, true)
         .field("本名", real_name, true)
         .field("役割", role, true)
         .field("名前の読み", name_reading, true)
@@ -112,10 +116,10 @@ pub fn help_embed(display_name: &str) -> serenity::CreateEmbed {
 pub fn export_help_embed() -> serenity::CreateEmbed {
     serenity::CreateEmbed::new()
         .title("活動時間エクスポート ヘルプ")
-        .description("月単位の活動時間を、Discord表示名あり・本名のみのCSV/PDF（計4ファイル）で出力する。month は必須。通常は preview で本人だけに送信する。")
+        .description("月単位の活動時間を、Discord表示名あり・本名のみのCSV/PDF/Excel（計6ファイル）で出力する。month は必須。通常は preview で本人だけに送信する。")
         .field(
             "使い方",
-            "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [real_name] [role] [name_reading]`\n代・学年・本名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport importprofiles file:<CSV>`\n管理者が名前・Discord ID・学年のCSVを一括登録する。\n\n`/attendanceexport clearuserconfig`\n代・学年・本名・役割・名前の読みをすべて解除する。\n\n`/attendanceexport help`\nこのヘルプを表示する。",
+            "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [department_course] [real_name] [role] [name_reading]`\n代・学年・学科・コース・本名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport importprofiles file:<CSV>`\n管理者が名前・Discord ID・学年のCSVを一括登録する。\n\n`/attendanceexport clearuserconfig`\n代・学年・学科・コース・本名・役割・名前の読みをすべて解除する。\n\n`/attendanceexport help`\nこのヘルプを表示する。",
             false,
         )
         .field(

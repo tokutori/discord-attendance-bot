@@ -196,6 +196,7 @@ pub struct UserProfile {
     pub user_id: i64,
     pub generation: Option<i64>,
     pub school_year: Option<i64>,
+    pub department_course: Option<String>,
     pub real_name: Option<String>,
     pub role: Option<String>,
     pub name_reading: Option<String>,
@@ -206,6 +207,7 @@ pub struct UserProfile {
 pub struct UserProfileUpdate<'a> {
     pub generation: Option<i64>,
     pub school_year: Option<i64>,
+    pub department_course: Option<&'a str>,
     pub real_name: Option<&'a str>,
     pub role: Option<&'a str>,
     pub name_reading: Option<&'a str>,
@@ -217,6 +219,7 @@ pub struct ActiveAttendanceMember {
     pub display_name: String,
     pub generation: Option<i64>,
     pub school_year: Option<i64>,
+    pub department_course: Option<String>,
     pub real_name: Option<String>,
     pub role: Option<String>,
     pub name_reading: Option<String>,

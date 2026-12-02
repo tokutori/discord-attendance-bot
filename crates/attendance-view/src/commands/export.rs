@@ -29,7 +29,8 @@ fn attachment_size_limit(ctx: Context<'_>) -> usize {
     }
 }
 
-/// 指定月の全メンバーの活動時間をCSV・PDFで出力する。
+/// 指定月の全メンバーの活動時間をCSV・PDF・Excelで出力する。
+#[allow(clippy::too_many_arguments)]
 #[poise::command(slash_command, guild_only)]
 pub async fn export(
     ctx: Context<'_>,
@@ -38,9 +39,17 @@ pub async fn export(
     #[description = "publishで本名を公開することを確認した場合のみ true"] confirm_public: Option<
         bool,
     >,
-    #[description = "出力形式（all: CSVとPDF、csv: CSVのみ。既定値 all）"] format: Option<
-        ExportFormat,
-    >,
+    #[description = "出力形式（all: CSV・PDF・Excel、csv: CSVのみ、excel: Excelのみ。既定値 all）"]
+    format: Option<ExportFormat>,
+    #[description = "帳票ヘッダのプロジェクト名（未指定時は環境設定）"]
+    #[max_length = 100]
+    project_name: Option<String>,
+    #[description = "帳票ヘッダの記入者（未指定時は環境設定）"]
+    #[max_length = 100]
+    reporter: Option<String>,
+    #[description = "帳票ヘッダのTA氏名（未指定時は環境設定）"]
+    #[max_length = 100]
+    ta_name: Option<String>,
 ) -> Result<(), Error> {
     let publish = matches!(mode.unwrap_or(ExportMode::Preview), ExportMode::Publish);
     ctx.defer_ephemeral().await?;
@@ -89,17 +98,38 @@ pub async fn export(
         tracing::info!(guild_id, user_id, month = %month_label,
             "publishing attendance export with personal data");
     }
+    // Report header values: command options win over environment settings
+    // (ATTENDANCE_PROJECT_NAME / ATTENDANCE_REPORTER_NAME / ATTENDANCE_TA_NAME).
+    let header_value = |option: Option<String>, env_key: &str| {
+        option
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var(env_key).ok())
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let report_header = Arc::new(attendance_export::ReportHeader {
+        project_name: header_value(project_name, "ATTENDANCE_PROJECT_NAME"),
+        reporter: header_value(reporter, "ATTENDANCE_REPORTER_NAME"),
+        ta_name: header_value(ta_name, "ATTENDANCE_TA_NAME"),
+    });
     let results = delivery::deliver(
         format.unwrap_or(ExportFormat::All),
         attachment_size_limit(ctx),
         |kind| {
             let export = Arc::clone(&export);
+            let report_header = Arc::clone(&report_header);
             async move {
                 if kind.is_pdf() {
                     // No database handle enters the renderer. A panic in this task
                     // becomes a per-file generation failure; already sent CSVs remain.
                     tokio::task::spawn_blocking(move || {
-                        attendance_export::to_pdf(&export, kind.identity())
+                        attendance_export::to_pdf(&export, kind.identity(), &report_header)
+                    })
+                    .await?
+                } else if kind.is_excel() {
+                    tokio::task::spawn_blocking(move || {
+                        attendance_export::to_xlsx(&export, kind.identity(), &report_header)
                     })
                     .await?
                 } else {
@@ -161,7 +191,7 @@ pub async fn export(
         description.push_str(&format!("{}: {status}\n", kind.suffix()));
     }
     description.push_str(
-        "\n再実行時は送信済みファイルの重複に注意。CSVのみ取得する場合は format:csv を指定する。",
+        "\n再実行時は送信済みファイルの重複に注意。CSVのみ取得する場合は format:csv、Excelのみ取得する場合は format:excel を指定する。",
     );
     if !export.notices.is_empty() {
         description.push_str("\n\n注記:\n");
@@ -324,7 +354,7 @@ mod tests {
                 .iter()
                 .map(|c| c.name.as_str())
                 .collect::<Vec<_>>(),
-            ["all", "csv"]
+            ["all", "csv", "excel"]
         );
         for subcommand in command.subcommands {
             assert!(

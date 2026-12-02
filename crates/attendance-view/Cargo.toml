@@ -15,6 +15,7 @@ dotenvy.workspace = true
 poise.workspace = true
 serenity.workspace = true
 printpdf.workspace = true
+rust_xlsxwriter.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
