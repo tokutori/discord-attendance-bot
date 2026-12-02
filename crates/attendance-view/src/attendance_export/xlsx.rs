@@ -28,22 +28,12 @@ pub fn to_xlsx(
     worksheet.write_string(3, 0, header.ta_line())?;
     const TABLE_HEADER_ROW: u32 = 5;
 
-    let identity_columns: u16 = match identity_mode {
-        IdentityMode::WithDiscordName => 6,
-        IdentityMode::RealNameOnly => 5,
-    };
+    // The report form shows school year, department/course and real name
+    // only; generation, role and Discord names stay in the CSV data export.
+    let identity_columns: u16 = 3;
     let total_column = identity_columns + export.dates.len() as u16;
 
-    let mut headers: Vec<String> = vec![
-        "代".into(),
-        "学年".into(),
-        "学科・コース".into(),
-        "本名".into(),
-        "役割".into(),
-    ];
-    if identity_mode == IdentityMode::WithDiscordName {
-        headers.push("Discord表示名".into());
-    }
+    let mut headers: Vec<String> = vec!["学年".into(), "学科・コース".into(), "本名".into()];
     for date in &export.dates {
         headers.push(format!("{}日", date.day()));
     }
