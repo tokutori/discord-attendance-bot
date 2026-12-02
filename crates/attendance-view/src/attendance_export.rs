@@ -334,7 +334,7 @@ fn encode_csv_cell(value: &str) -> String {
 
 pub fn to_csv(export: &MonthlyExport, identity_mode: IdentityMode) -> Vec<u8> {
     let mut output = String::from("\u{feff}");
-    output.push_str("代,学年,学科・コース,本名,役割");
+    output.push_str("代,学年,学科・コース,氏名,役割");
     if identity_mode == IdentityMode::WithDiscordName {
         output.push_str(",Discord表示名");
     }
@@ -506,7 +506,7 @@ mod tests {
 
         let real_name_only =
             String::from_utf8(to_csv(&export, IdentityMode::RealNameOnly)).unwrap();
-        assert!(real_name_only.starts_with("\u{feff}代,学年,学科・コース,本名,役割,1日"));
+        assert!(real_name_only.starts_with("\u{feff}代,学年,学科・コース,氏名,役割,1日"));
         assert!(!real_name_only.contains("Discord表示名"));
     }
 

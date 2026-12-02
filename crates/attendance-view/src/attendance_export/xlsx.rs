@@ -40,7 +40,7 @@ pub fn to_xlsx(
     let identity_columns: u16 = 3;
     let total_column = identity_columns + export.dates.len() as u16;
 
-    let mut headers: Vec<String> = vec!["学年".into(), "学科・コース".into(), "本名".into()];
+    let mut headers: Vec<String> = vec!["学年".into(), "学科・コース".into(), "氏名".into()];
     for date in &export.dates {
         headers.push(format!("{}/{}", date.month(), date.day()));
     }

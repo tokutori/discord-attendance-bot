@@ -27,7 +27,7 @@ pub struct ParsedProfileCsv {
     pub errors: Vec<ProfileCsvError>,
 }
 
-const NAME_HEADERS: &[&str] = &["名前", "本名", "氏名", "name", "real_name", "realname"];
+const NAME_HEADERS: &[&str] = &["名前", "氏名", "本名", "name", "real_name", "realname"];
 const ID_HEADERS: &[&str] = &[
     "discordid",
     "discord_id",
@@ -156,7 +156,7 @@ pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
     };
     let headers: Vec<String> = header.iter().map(|cell| normalize_header(cell)).collect();
     let name_column = find_column(&headers, NAME_HEADERS)
-        .ok_or_else(|| "名前の列（名前／本名／name）が見つからない".to_string())?;
+        .ok_or_else(|| "名前の列（名前／氏名／name）が見つからない".to_string())?;
     let id_column = find_column(&headers, ID_HEADERS)
         .ok_or_else(|| "Discord IDの列（Discord ID／discord_id）が見つからない".to_string())?;
     let year_column = find_column(&headers, YEAR_HEADERS)

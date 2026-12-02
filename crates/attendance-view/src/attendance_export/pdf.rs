@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn wraps_long_userconfig_identity_without_losing_school_year_or_name() {
         let real_name =
-            "非常に長い本名を持つ帳票確認用ユーザー山田太郎第二確認用氏名文字列佐藤花子";
+            "非常に長い氏名を持つ帳票確認用ユーザー山田太郎第二確認用氏名文字列佐藤花子";
         let role = "出席管理システム運用責任者兼会計監査担当";
         let row = ExportRow {
             user_id: 9_876_543_210,

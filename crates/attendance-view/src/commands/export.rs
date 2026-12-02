@@ -36,7 +36,7 @@ pub async fn export(
     ctx: Context<'_>,
     #[description = "対象月（YYYY-MM）"] month: String,
     #[description = "送信範囲（既定値 preview）"] mode: Option<ExportMode>,
-    #[description = "publishで本名を公開することを確認した場合のみ true"] confirm_public: Option<
+    #[description = "publishで氏名を公開することを確認した場合のみ true"] confirm_public: Option<
         bool,
     >,
     #[description = "出力形式（all: CSV・PDF・Excel、csv: CSVのみ、excel: Excelのみ。既定値 all）"]
@@ -74,7 +74,7 @@ pub async fn export(
             CreateReply::default()
                 .embed(presentation::error_embed(
                     "公開エクスポートは実行されなかった",
-                    "publishは全メンバーの本名と活動時間をチャンネルへ公開する。公開範囲と同意を確認したうえで、confirm_public に true を指定して再実行してほしい。previewには確認は不要。",
+                    "publishは全メンバーの氏名と活動時間をチャンネルへ公開する。公開範囲と同意を確認したうえで、confirm_public に true を指定して再実行してほしい。previewには確認は不要。",
                 ))
                 .ephemeral(true),
         )

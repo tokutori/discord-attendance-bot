@@ -49,7 +49,7 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// CSV・PDFと活動中名簿に使用する本人の代・学年・本名・役割・読み仮名を設定する。
+/// CSV・PDFと活動中名簿に使用する本人の代・学年・氏名・役割・読み仮名を設定する。
 #[poise::command(slash_command, guild_only)]
 pub async fn userconfig(
     ctx: Context<'_>,
@@ -58,13 +58,13 @@ pub async fn userconfig(
     #[description = "学科・コース"]
     #[max_length = 100]
     department_course: Option<String>,
-    #[description = "CSV・PDFに表示する本名"]
+    #[description = "CSV・PDFに表示する氏名"]
     #[max_length = 100]
     real_name: Option<String>,
     #[description = "代表・新入生・班名などの役割"]
     #[max_length = 100]
     role: Option<String>,
-    #[description = "名簿を五十音順に並べるための本名の読み仮名"]
+    #[description = "名簿を五十音順に並べるための氏名の読み仮名"]
     #[max_length = 100]
     name_reading: Option<String>,
 ) -> Result<(), Error> {
@@ -83,7 +83,7 @@ pub async fn userconfig(
             CreateReply::default()
                 .embed(presentation::error_embed(
                     "ユーザー設定を確認してください",
-                    "本名・役割・名前の読みには空白だけの値を指定できない。",
+                    "氏名・役割・名前の読みには空白だけの値を指定できない。",
                 ))
                 .ephemeral(true),
         )
@@ -249,7 +249,7 @@ pub async fn importprofiles(
         registered += 1;
     }
     let mut message = format!(
-        "{}件のプロフィールを登録した。本名・学年・学科・コース（列がある場合）を更新し、代・役割・名前の読みは変更していない。",
+        "{}件のプロフィールを登録した。氏名・学年・学科・コース（列がある場合）を更新し、代・役割・名前の読みは変更していない。",
         registered
     );
     if !parsed.errors.is_empty() {
@@ -273,14 +273,14 @@ pub async fn importprofiles(
     Ok(())
 }
 
-/// 本人の代・本名・役割・読み仮名の設定をすべて解除する。
+/// 本人の代・氏名・役割・読み仮名の設定をすべて解除する。
 #[poise::command(slash_command, guild_only)]
 pub async fn clearuserconfig(ctx: Context<'_>) -> Result<(), Error> {
     ctx.defer_ephemeral().await?;
     let (guild_id, user_id) = ids(ctx)?;
     let deleted = repository::delete_user_profile(&ctx.data().database, guild_id, user_id).await?;
     let description = if deleted {
-        "代・学年・学科・コース・本名・役割・名前の読みをすべて削除した。活動記録は変更していない。"
+        "代・学年・学科・コース・氏名・役割・名前の読みをすべて削除した。活動記録は変更していない。"
     } else {
         "削除するユーザー設定はなかった。活動記録は変更していない。"
     };

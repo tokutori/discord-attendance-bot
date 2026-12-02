@@ -52,20 +52,20 @@ pub fn auto_end_notice_text(notice: &AutoEndNotice) -> String {
 pub fn export_help_embed() -> serenity::CreateEmbed {
     serenity::CreateEmbed::new()
         .title("活動時間エクスポート ヘルプ")
-        .description("月単位の活動時間を、Discord表示名あり・本名のみのCSV/PDF/Excelで出力する。format:csv はCSV2個のみ、format:excel はExcel4個（◯版・時間版）のみ、既定の all はPDF4個とExcel4個も出力する。各ファイルを別メッセージで送り、PDF失敗時もCSVを取得できる。month は必須。通常は preview で本人だけに送信する。")
+        .description("月単位の活動時間を、Discord表示名あり・氏名のみのCSV/PDF/Excelで出力する。format:csv はCSV2個のみ、format:excel はExcel4個（◯版・時間版）のみ、既定の all はPDF4個とExcel4個も出力する。各ファイルを別メッセージで送り、PDF失敗時もCSVを取得できる。month は必須。通常は preview で本人だけに送信する。")
         .field(
             "使い方",
-            "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public] [format:all|csv|excel]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [department_course] [real_name] [role] [name_reading]`\n代・学年・学科・コース・本名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport clearuserconfig`\n代・学年・学科・コース・本名・役割・名前の読みをすべて解除する。\n\n`/attendanceview help`\nこのヘルプを表示する。",
+            "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public] [format:all|csv|excel]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [department_course] [real_name] [role] [name_reading]`\n代・学年・学科・コース・氏名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport clearuserconfig`\n代・学年・学科・コース・氏名・役割・名前の読みをすべて解除する。\n\n`/attendanceview help`\nこのヘルプを表示する。",
             false,
         )
         .field(
             "出力内容",
-            "10ファイルとも活動中名簿と同じく、役割 → 代 → 名前の読み順に並べる。Discord表示名あり版は本名未設定時にDiscord表示名を使用し、本名のみ版は「未設定」と表示する。CSVの活動時間セルは `時間:分` 形式で、0時間は `0:00` と表示する。PDF・Excelは様式として、活動した日に `◯` を表示し、合計列は活動日数を表示する。あわせて、日別に活動時間を表示し合計列が合計時間の時間版（ファイル名に `-time`）も出力する。氏名情報は学年・学科・コース・本名のみとする。",
+            "10ファイルとも活動中名簿と同じく、役割 → 代 → 名前の読み順に並べる。Discord表示名あり版は氏名未設定時にDiscord表示名を使用し、氏名のみ版は「未設定」と表示する。CSVの活動時間セルは `時間:分` 形式で、0時間は `0:00` と表示する。PDF・Excelは様式として、活動した日に `◯` を表示し、合計列は活動日数を表示する。あわせて、日別に活動時間を表示し合計列が合計時間の時間版（ファイル名に `-time`）も出力する。氏名情報は学年・学科・コース・氏名のみとする。",
             false,
         )
         .field(
             "preview / publish",
-            "`preview`（既定）: 実行者だけに表示する。\n`publish`: サーバー全員が見られるメッセージとして送信する。confirm_public:true の明示確認が必要。\n\n全員分の本名と活動時間を扱うため、exportの実行には「サーバー管理」権限が必要。",
+            "`preview`（既定）: 実行者だけに表示する。\n`publish`: サーバー全員が見られるメッセージとして送信する。confirm_public:true の明示確認が必要。\n\n全員分の氏名と活動時間を扱うため、exportの実行には「サーバー管理」権限が必要。",
             false,
         )
         .field(
@@ -111,7 +111,7 @@ pub fn user_profile_embed(profile: Option<&UserProfile>, updated: bool) -> seren
         .field("代", generation, true)
         .field("学年", school_year, true)
         .field("学科・コース", department_course, true)
-        .field("本名", real_name, true)
+        .field("氏名", real_name, true)
         .field("役割", role, true)
         .field("名前の読み", name_reading, true)
         .footer(serenity::CreateEmbedFooter::new(
