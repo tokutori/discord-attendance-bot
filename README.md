@@ -36,7 +36,8 @@
 - `/attendance help`
 - `/attendance panel`（管理者が実行チャンネルへ共用 join・exit ボタンを設置）
 - `/attendanceview export month [mode] [confirm_public] [format]`
-- `/attendanceexport userconfig [generation] [real_name] [role] [name_reading]`
+- `/attendanceexport userconfig [generation] [school_year] [real_name] [role] [name_reading]`
+- `/attendanceexport importprofiles file:<CSV>`（管理者が名前・Discord ID・学年のCSVを一括登録）
 - `/attendanceexport clearuserconfig`
 - `/attendanceexport help`
 - `/attendanceview help`
@@ -145,7 +146,7 @@ ActivityはBotの共有Presenceであり、担当GuildやTopicの閲覧権限に
 
 ## 個人情報と削除
 
-DBにはDiscord user ID、履歴上の表示名、活動時刻、任意の備考、任意の本名・役割・代・名前の読みを保存します。運用者はDBとバックアップへのアクセスを制限し、利用者へ保存目的と保持期間を説明してください。
+DBにはDiscord user ID、履歴上の表示名、活動時刻、任意の備考、任意の本名・役割・代・学年・名前の読みを保存します。運用者はDBとバックアップへのアクセスを制限し、利用者へ保存目的と保持期間を説明してください。
 
 - `/attendanceexport clearuserconfig`: 本名などのプロフィール情報だけを解除します。
 - `/attendance erase confirmation:DELETE`: 本人の全セッション、変更履歴、確認要求、自動終了イベント、プロフィールを稼働DBから物理削除します。

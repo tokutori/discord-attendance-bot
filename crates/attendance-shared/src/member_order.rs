@@ -6,6 +6,7 @@ use crate::text::japanese_sort_key;
 pub struct MemberOrderKey<'a> {
     pub user_id: i64,
     pub generation: Option<i64>,
+    pub school_year: Option<i64>,
     pub real_name: Option<&'a str>,
     pub role: Option<&'a str>,
     pub name_reading: Option<&'a str>,
@@ -23,10 +24,12 @@ fn compare_optional_text(left: Option<&str>, right: Option<&str>) -> Ordering {
 
 pub fn compare(left: MemberOrderKey<'_>, right: MemberOrderKey<'_>) -> Ordering {
     let left_unconfigured = left.generation.is_none()
+        && left.school_year.is_none()
         && left.real_name.is_none()
         && left.role.is_none()
         && left.name_reading.is_none();
     let right_unconfigured = right.generation.is_none()
+        && right.school_year.is_none()
         && right.real_name.is_none()
         && right.role.is_none()
         && right.name_reading.is_none();
@@ -35,6 +38,8 @@ pub fn compare(left: MemberOrderKey<'_>, right: MemberOrderKey<'_>) -> Ordering 
         .then_with(|| compare_optional_text(left.role, right.role))
         .then_with(|| left.generation.is_none().cmp(&right.generation.is_none()))
         .then_with(|| left.generation.cmp(&right.generation))
+        .then_with(|| left.school_year.is_none().cmp(&right.school_year.is_none()))
+        .then_with(|| left.school_year.cmp(&right.school_year))
         .then_with(|| {
             compare_optional_text(
                 left.name_reading

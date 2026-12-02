@@ -56,6 +56,7 @@ fn member_order_key(member: &repository::ActiveAttendanceMember) -> MemberOrderK
     MemberOrderKey {
         user_id: member.user_id,
         generation: member.generation,
+        school_year: member.school_year,
         real_name: member.real_name.as_deref(),
         role: member.role.as_deref(),
         name_reading: member.name_reading.as_deref(),
@@ -164,6 +165,7 @@ mod tests {
             user_id,
             display_name: display_name.into(),
             generation,
+            school_year: None,
             real_name: real_name.map(str::to_owned),
             role: role.map(str::to_owned),
             name_reading: name_reading.map(str::to_owned),

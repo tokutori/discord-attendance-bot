@@ -1,0 +1,250 @@
+//! Parses the member CSV used for bulk profile registration: each row links
+//! a display name, a Discord user ID and a school year (`学年`).
+//!
+//! The parser accepts UTF-8 (with or without BOM), quoted fields and CRLF or
+//! LF line endings. Header names are matched against Japanese and English
+//! aliases. Invalid rows never abort the whole file: they are reported with
+//! their line number so an administrator can fix and re-upload them.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileCsvRow {
+    pub user_id: i64,
+    pub real_name: String,
+    pub school_year: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileCsvError {
+    /// 1-based line number in the uploaded file where the row starts.
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ParsedProfileCsv {
+    pub rows: Vec<ProfileCsvRow>,
+    pub errors: Vec<ProfileCsvError>,
+}
+
+const NAME_HEADERS: &[&str] = &["名前", "本名", "氏名", "name", "real_name", "realname"];
+const ID_HEADERS: &[&str] = &[
+    "discordid",
+    "discord_id",
+    "discord",
+    "ユーザーid",
+    "ユーザーＩＤ",
+    "userid",
+    "user_id",
+    "id",
+];
+const YEAR_HEADERS: &[&str] = &["学年", "school_year", "schoolyear", "年"];
+
+fn normalize_header(cell: &str) -> String {
+    cell.trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '　')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn find_column(headers: &[String], aliases: &[&str]) -> Option<usize> {
+    let normalized: Vec<String> = aliases.iter().map(|a| normalize_header(a)).collect();
+    headers
+        .iter()
+        .position(|header| normalized.contains(header))
+}
+
+/// Splits CSV text into records, honouring quoted fields. Returns each
+/// record with the 1-based line number at which it starts.
+fn records(text: &str) -> Vec<(usize, Vec<String>)> {
+    let mut output = Vec::new();
+    let mut record: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut line = 1_usize;
+    let mut record_line = 1_usize;
+    let mut chars = text.chars().peekable();
+    let mut touched = false;
+    while let Some(character) = chars.next() {
+        match character {
+            '"' if in_quotes && chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                touched = true;
+            }
+            ',' if !in_quotes => {
+                record.push(std::mem::take(&mut field));
+                touched = true;
+            }
+            '\r' | '\n' if !in_quotes => {
+                if character == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                line += 1;
+                record.push(std::mem::take(&mut field));
+                output.push((record_line, std::mem::take(&mut record)));
+                record_line = line;
+                touched = false;
+            }
+            '\n' if in_quotes => {
+                line += 1;
+                field.push(character);
+            }
+            _ => {
+                field.push(character);
+                touched = true;
+            }
+        }
+    }
+    if touched || !field.is_empty() || !record.is_empty() {
+        record.push(field);
+        output.push((record_line, record));
+    }
+    output
+}
+
+fn normalize_digits(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// Parses a school-year cell: `2`, `2年` and full-width digits are accepted.
+pub fn parse_school_year(cell: &str) -> Option<i64> {
+    let normalized = normalize_digits(cell.trim());
+    let digits = normalized.strip_suffix('年').unwrap_or(&normalized).trim();
+    let year: i64 = digits.parse().ok()?;
+    (1..=12).contains(&year).then_some(year)
+}
+
+/// Parses a Discord user ID cell as a positive snowflake-sized integer.
+pub fn parse_user_id(cell: &str) -> Option<i64> {
+    let normalized = normalize_digits(cell.trim());
+    if normalized.is_empty() || !normalized.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let id: i64 = normalized.parse().ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Parses the whole file. A missing required header or undecodable input is
+/// a fatal `Err`; row-level problems are collected in `errors`.
+pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|_| "CSVはUTF-8で保存してほしい（Excelでは「CSV UTF-8」を選ぶ）".to_string())?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let all = records(text);
+    let Some((_, header)) = all.first() else {
+        return Err("CSVが空である".into());
+    };
+    let headers: Vec<String> = header.iter().map(|cell| normalize_header(cell)).collect();
+    let name_column = find_column(&headers, NAME_HEADERS)
+        .ok_or_else(|| "名前の列（名前／本名／name）が見つからない".to_string())?;
+    let id_column = find_column(&headers, ID_HEADERS)
+        .ok_or_else(|| "Discord IDの列（Discord ID／discord_id）が見つからない".to_string())?;
+    let year_column = find_column(&headers, YEAR_HEADERS)
+        .ok_or_else(|| "学年の列（学年／school_year）が見つからない".to_string())?;
+
+    let mut parsed = ParsedProfileCsv::default();
+    let mut seen: Vec<i64> = Vec::new();
+    for (line, record) in all.iter().skip(1) {
+        if record.iter().all(|cell| cell.trim().is_empty()) {
+            continue;
+        }
+        let cell = |column: usize| record.get(column).map(|value| value.trim()).unwrap_or("");
+        let fail = |parsed: &mut ParsedProfileCsv, message: &str| {
+            parsed.errors.push(ProfileCsvError {
+                line: *line,
+                message: message.into(),
+            });
+        };
+        let Some(user_id) = parse_user_id(cell(id_column)) else {
+            fail(&mut parsed, "Discord IDが数値ではない");
+            continue;
+        };
+        if seen.contains(&user_id) {
+            fail(&mut parsed, "Discord IDが重複している");
+            continue;
+        }
+        let real_name = cell(name_column);
+        if real_name.is_empty() || real_name.chars().count() > 100 {
+            fail(&mut parsed, "名前が空、または100文字を超えている");
+            continue;
+        }
+        let Some(school_year) = parse_school_year(cell(year_column)) else {
+            fail(&mut parsed, "学年は1から12の整数で指定してほしい");
+            continue;
+        };
+        seen.push(user_id);
+        parsed.rows.push(ProfileCsvRow {
+            user_id,
+            real_name: real_name.to_owned(),
+            school_year,
+        });
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_japanese_headers_quoted_names_and_year_suffixes() {
+        let csv = "名前,Discord ID,学年\r\n\"山田,太郎\",123456789012345678,2年\n佐藤花子,234567890123456789,３\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert!(parsed.errors.is_empty());
+        assert_eq!(
+            parsed.rows,
+            [
+                ProfileCsvRow {
+                    user_id: 123456789012345678,
+                    real_name: "山田,太郎".into(),
+                    school_year: 2,
+                },
+                ProfileCsvRow {
+                    user_id: 234567890123456789,
+                    real_name: "佐藤花子".into(),
+                    school_year: 3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_english_headers_with_bom() {
+        let csv = "\u{feff}name,discord_id,school_year\nAlice,111,1\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].school_year, 1);
+    }
+
+    #[test]
+    fn invalid_rows_are_reported_with_line_numbers_and_valid_rows_survive() {
+        let csv = "名前,Discord ID,学年\n\
+                   山田太郎,abc,2\n\
+                   ,222,2\n\
+                   佐藤花子,333,13\n\
+                   鈴木一郎,444,4\n\
+                   高橋健,444,1\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].real_name, "鈴木一郎");
+        let lines: Vec<usize> = parsed.errors.iter().map(|error| error.line).collect();
+        assert_eq!(lines, [2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn missing_headers_and_non_utf8_are_fatal() {
+        assert!(parse_profile_csv("名前,学年\n山田,2\n".as_bytes()).is_err());
+        assert!(parse_profile_csv(&[0x82, 0xa0]).is_err());
+        assert!(parse_profile_csv("".as_bytes()).is_err());
+    }
+}

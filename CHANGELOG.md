@@ -21,6 +21,7 @@
 ## [1.0.0] - 2026-08-22
 
 ### Added
+- プロフィールに学年（school_year）を追加し、PDF・CSVへ「X年」として表示するようにした。管理者が名前・Discord ID・学年のCSVを添付して一括登録する `/attendanceexport importprofiles` を追加。
 
 - 引数なしで動く1 Guild向けstandalone設定
 - タイムゾーン、自動終了、ステータス表示、更新間隔、SQLite同期方式の設定

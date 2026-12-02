@@ -6,6 +6,7 @@ pub mod framework_error;
 pub mod maintenance;
 pub mod panel;
 pub mod presentation;
+pub mod profile_csv;
 pub mod repository;
 
 use sqlx::SqlitePool;
