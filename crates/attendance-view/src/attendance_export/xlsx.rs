@@ -35,7 +35,7 @@ pub fn to_xlsx(
 
     let mut headers: Vec<String> = vec!["学年".into(), "学科・コース".into(), "本名".into()];
     for date in &export.dates {
-        headers.push(format!("{}日", date.day()));
+        headers.push(format!("{}/{}", date.month(), date.day()));
     }
     headers.push("合計".into());
     for (index, header) in headers.iter().enumerate() {

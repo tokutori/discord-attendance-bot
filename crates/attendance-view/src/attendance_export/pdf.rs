@@ -254,7 +254,7 @@ fn add_pdf_table(
         add_pdf_text(
             ops,
             font,
-            date.day().to_string(),
+            format!("{}/{}", date.month(), date.day()),
             x_positions[index + 1] + 0.5,
             centered_text_y(top, row_height, 6.3),
             6.3,
