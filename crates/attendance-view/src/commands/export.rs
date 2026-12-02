@@ -124,12 +124,22 @@ pub async fn export(
                     // No database handle enters the renderer. A panic in this task
                     // becomes a per-file generation failure; already sent CSVs remain.
                     tokio::task::spawn_blocking(move || {
-                        attendance_export::to_pdf(&export, kind.identity(), &report_header)
+                        attendance_export::to_pdf(
+                            &export,
+                            kind.identity(),
+                            &report_header,
+                            kind.style(),
+                        )
                     })
                     .await?
                 } else if kind.is_excel() {
                     tokio::task::spawn_blocking(move || {
-                        attendance_export::to_xlsx(&export, kind.identity(), &report_header)
+                        attendance_export::to_xlsx(
+                            &export,
+                            kind.identity(),
+                            &report_header,
+                            kind.style(),
+                        )
                     })
                     .await?
                 } else {

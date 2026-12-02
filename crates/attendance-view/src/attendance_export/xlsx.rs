@@ -1,12 +1,19 @@
 use chrono::Datelike;
 use rust_xlsxwriter::{Color, Format, FormatPattern, Workbook};
 
-use super::{IdentityMode, MonthlyExport, ReportHeader, activity_days, activity_mark};
+use super::{IdentityMode, MonthlyExport, ReportHeader, ReportStyle, activity_days, activity_mark};
+
+/// Excel stores times as fractions of a day, so a duration in seconds
+/// becomes `seconds / 86400` in the Times style.
+fn seconds_to_day_fraction(seconds: i64) -> f64 {
+    seconds.max(0) as f64 / 86_400.0
+}
 
 pub fn to_xlsx(
     export: &MonthlyExport,
     identity_mode: IdentityMode,
     header: &ReportHeader,
+    style: ReportStyle,
 ) -> anyhow::Result<Vec<u8>> {
     let mut workbook = Workbook::new();
     let header_format = Format::new()
@@ -61,26 +68,60 @@ pub fn to_xlsx(
         // starting with `=` stay literal without CSV-style sanitizing.
         worksheet.write_string(sheet_row, 2, identity_mode.name(row))?;
         let mut column = identity_columns;
-        for seconds in &row.daily_seconds {
-            let mark = activity_mark(*seconds);
-            if !mark.is_empty() {
-                worksheet.write_string(sheet_row, column, mark)?;
+        match style {
+            ReportStyle::Marks => {
+                for seconds in &row.daily_seconds {
+                    let mark = activity_mark(*seconds);
+                    if !mark.is_empty() {
+                        worksheet.write_string(sheet_row, column, mark)?;
+                    }
+                    column += 1;
+                }
+                worksheet.write_number(sheet_row, total_column, activity_days(row) as f64)?;
             }
-            column += 1;
+            ReportStyle::Times => {
+                let time_format = Format::new().set_num_format("[h]:mm");
+                for seconds in &row.daily_seconds {
+                    worksheet.write_number_with_format(
+                        sheet_row,
+                        column,
+                        seconds_to_day_fraction(*seconds),
+                        &time_format,
+                    )?;
+                    column += 1;
+                }
+                worksheet.write_number_with_format(
+                    sheet_row,
+                    total_column,
+                    seconds_to_day_fraction(row.total_seconds),
+                    &time_format,
+                )?;
+            }
         }
-        worksheet.write_number(sheet_row, total_column, activity_days(row) as f64)?;
     }
 
     worksheet.set_column_width(0, 6)?;
     worksheet.set_column_width(1, 24)?;
     worksheet.set_column_width(2, 20)?;
+    let day_width = match style {
+        ReportStyle::Marks => 4,
+        ReportStyle::Times => 7,
+    };
     let mut column = identity_columns;
     for _ in &export.dates {
-        worksheet.set_column_width(column, 4)?;
+        worksheet.set_column_width(column, day_width)?;
         column += 1;
     }
     worksheet.set_column_width(total_column, 8)?;
     worksheet.set_freeze_panes(TABLE_HEADER_ROW + 1, identity_columns)?;
+
+    // Print setup: A4 landscape, the whole month fits on one page width,
+    // with the header block and table header repeated on every page.
+    worksheet.set_paper_size(9); // A4
+    worksheet.set_landscape();
+    worksheet.set_print_fit_to_pages(1, 0);
+    worksheet.set_margins(0.25, 0.25, 0.4, 0.4, 0.2, 0.2);
+    worksheet.set_repeat_rows(0, TABLE_HEADER_ROW)?;
 
     if !export.notices.is_empty() {
         let notices = workbook.add_worksheet();
@@ -126,12 +167,20 @@ mod tests {
     }
 
     #[test]
+    fn seconds_convert_to_day_fractions() {
+        assert_eq!(seconds_to_day_fraction(0), 0.0);
+        assert_eq!(seconds_to_day_fraction(3600), 1.0 / 24.0);
+        assert_eq!(seconds_to_day_fraction(-1), 0.0);
+    }
+
+    #[test]
     fn generates_a_zip_based_workbook_for_both_identity_modes() {
         for identity_mode in [IdentityMode::WithDiscordName, IdentityMode::RealNameOnly] {
             let xlsx = to_xlsx(
                 &sample_export(Vec::new()),
                 identity_mode,
                 &ReportHeader::default(),
+                ReportStyle::Marks,
             )
             .unwrap();
             // xlsx is a zip archive; a workbook with styles and a sheet is
@@ -147,6 +196,7 @@ mod tests {
             &sample_export(vec!["暫定集計".into()]),
             IdentityMode::WithDiscordName,
             &ReportHeader::default(),
+            ReportStyle::Times,
         )
         .unwrap();
         assert!(xlsx.starts_with(b"PK"));

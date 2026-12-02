@@ -258,6 +258,14 @@ fn build_monthly_export_in(
     })
 }
 
+/// Which report form to render: Marks (◯ per active day, total = activity
+/// days) or Times (the day's duration, total = total duration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportStyle {
+    Marks,
+    Times,
+}
+
 /// Report mark for a day: ◯ when activity was recorded, blank otherwise.
 /// PDF and Excel use this form-style display; CSV keeps numeric durations.
 pub fn activity_mark(seconds: i64) -> &'static str {
@@ -731,6 +739,7 @@ mod tests {
             &export,
             IdentityMode::WithDiscordName,
             &ReportHeader::default(),
+            ReportStyle::Marks,
         )
         .unwrap();
         assert!(pdf.starts_with(b"%PDF-"));

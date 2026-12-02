@@ -1,6 +1,9 @@
 use std::future::Future;
 
-use crate::{Error, attendance_export::IdentityMode};
+use crate::{
+    Error,
+    attendance_export::{IdentityMode, ReportStyle},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
 pub(super) enum ExportFormat {
@@ -18,8 +21,12 @@ pub(super) enum FileKind {
     CsvRealName,
     PdfWithDiscord,
     PdfRealName,
+    PdfTimeWithDiscord,
+    PdfTimeRealName,
     ExcelWithDiscord,
     ExcelRealName,
+    ExcelTimeWithDiscord,
+    ExcelTimeRealName,
 }
 
 impl FileKind {
@@ -28,21 +35,47 @@ impl FileKind {
     }
 
     pub fn is_pdf(self) -> bool {
-        matches!(self, Self::PdfWithDiscord | Self::PdfRealName)
+        matches!(
+            self,
+            Self::PdfWithDiscord
+                | Self::PdfRealName
+                | Self::PdfTimeWithDiscord
+                | Self::PdfTimeRealName
+        )
     }
 
     pub fn is_excel(self) -> bool {
-        matches!(self, Self::ExcelWithDiscord | Self::ExcelRealName)
+        matches!(
+            self,
+            Self::ExcelWithDiscord
+                | Self::ExcelRealName
+                | Self::ExcelTimeWithDiscord
+                | Self::ExcelTimeRealName
+        )
+    }
+
+    pub fn style(self) -> ReportStyle {
+        match self {
+            Self::PdfTimeWithDiscord
+            | Self::PdfTimeRealName
+            | Self::ExcelTimeWithDiscord
+            | Self::ExcelTimeRealName => ReportStyle::Times,
+            _ => ReportStyle::Marks,
+        }
     }
 
     pub fn identity(self) -> IdentityMode {
         match self {
-            Self::CsvWithDiscord | Self::PdfWithDiscord | Self::ExcelWithDiscord => {
-                IdentityMode::WithDiscordName
-            }
-            Self::CsvRealName | Self::PdfRealName | Self::ExcelRealName => {
-                IdentityMode::RealNameOnly
-            }
+            Self::CsvWithDiscord
+            | Self::PdfWithDiscord
+            | Self::PdfTimeWithDiscord
+            | Self::ExcelWithDiscord
+            | Self::ExcelTimeWithDiscord => IdentityMode::WithDiscordName,
+            Self::CsvRealName
+            | Self::PdfRealName
+            | Self::PdfTimeRealName
+            | Self::ExcelRealName
+            | Self::ExcelTimeRealName => IdentityMode::RealNameOnly,
         }
     }
 
@@ -52,8 +85,12 @@ impl FileKind {
             Self::CsvRealName => "real-name-only.csv",
             Self::PdfWithDiscord => "with-discord.pdf",
             Self::PdfRealName => "real-name-only.pdf",
+            Self::PdfTimeWithDiscord => "with-discord-time.pdf",
+            Self::PdfTimeRealName => "real-name-only-time.pdf",
             Self::ExcelWithDiscord => "with-discord.xlsx",
             Self::ExcelRealName => "real-name-only.xlsx",
+            Self::ExcelTimeWithDiscord => "with-discord-time.xlsx",
+            Self::ExcelTimeRealName => "real-name-only-time.xlsx",
         }
     }
 }
@@ -102,8 +139,12 @@ where
         FileKind::CsvRealName,
         FileKind::PdfWithDiscord,
         FileKind::PdfRealName,
+        FileKind::PdfTimeWithDiscord,
+        FileKind::PdfTimeRealName,
         FileKind::ExcelWithDiscord,
         FileKind::ExcelRealName,
+        FileKind::ExcelTimeWithDiscord,
+        FileKind::ExcelTimeRealName,
     ] {
         let included = match format {
             ExportFormat::All => true,
@@ -183,6 +224,8 @@ mod tests {
             vec![
                 (FileKind::ExcelWithDiscord, Ok(())),
                 (FileKind::ExcelRealName, Ok(())),
+                (FileKind::ExcelTimeWithDiscord, Ok(())),
+                (FileKind::ExcelTimeRealName, Ok(())),
             ]
         );
     }
@@ -215,8 +258,12 @@ mod tests {
                 (FileKind::CsvRealName, Ok(())),
                 (FileKind::PdfWithDiscord, Err(Failure::Generation)),
                 (FileKind::PdfRealName, Ok(())),
+                (FileKind::PdfTimeWithDiscord, Ok(())),
+                (FileKind::PdfTimeRealName, Ok(())),
                 (FileKind::ExcelWithDiscord, Ok(())),
                 (FileKind::ExcelRealName, Ok(())),
+                (FileKind::ExcelTimeWithDiscord, Ok(())),
+                (FileKind::ExcelTimeRealName, Ok(())),
             ]
         );
         assert_eq!(
@@ -229,10 +276,18 @@ mod tests {
                 ("generate", FileKind::PdfWithDiscord),
                 ("generate", FileKind::PdfRealName),
                 ("send", FileKind::PdfRealName),
+                ("generate", FileKind::PdfTimeWithDiscord),
+                ("send", FileKind::PdfTimeWithDiscord),
+                ("generate", FileKind::PdfTimeRealName),
+                ("send", FileKind::PdfTimeRealName),
                 ("generate", FileKind::ExcelWithDiscord),
                 ("send", FileKind::ExcelWithDiscord),
                 ("generate", FileKind::ExcelRealName),
                 ("send", FileKind::ExcelRealName),
+                ("generate", FileKind::ExcelTimeWithDiscord),
+                ("send", FileKind::ExcelTimeWithDiscord),
+                ("generate", FileKind::ExcelTimeRealName),
+                ("send", FileKind::ExcelTimeRealName),
             ]
         );
     }
@@ -271,8 +326,12 @@ mod tests {
                 (FileKind::CsvRealName, Ok(())),
                 (FileKind::PdfWithDiscord, Err(Failure::AttachmentLimit)),
                 (FileKind::PdfRealName, Ok(())),
+                (FileKind::PdfTimeWithDiscord, Ok(())),
+                (FileKind::PdfTimeRealName, Ok(())),
                 (FileKind::ExcelWithDiscord, Ok(())),
                 (FileKind::ExcelRealName, Ok(())),
+                (FileKind::ExcelTimeWithDiscord, Ok(())),
+                (FileKind::ExcelTimeRealName, Ok(())),
             ]
         );
         assert_eq!(
@@ -281,8 +340,12 @@ mod tests {
                 FileKind::CsvWithDiscord,
                 FileKind::CsvRealName,
                 FileKind::PdfRealName,
+                FileKind::PdfTimeWithDiscord,
+                FileKind::PdfTimeRealName,
                 FileKind::ExcelWithDiscord,
                 FileKind::ExcelRealName,
+                FileKind::ExcelTimeWithDiscord,
+                FileKind::ExcelTimeRealName,
             ]
         );
     }
@@ -312,7 +375,10 @@ mod tests {
         .await;
         assert!(results.iter().all(|(_, result)| result.is_ok()));
         let sizes = sizes.lock().unwrap();
-        assert_eq!(*sizes, vec![10, 10, 19_496_920, 19_496_551, 10, 10]);
+        assert_eq!(
+            *sizes,
+            vec![10, 10, 19_496_920, 19_496_551, 10, 10, 10, 10, 10, 10]
+        );
         assert!(sizes.iter().sum::<usize>() > 25 * 1024 * 1024);
         assert!(sizes.iter().all(|size| *size <= FILE_BUDGET));
     }

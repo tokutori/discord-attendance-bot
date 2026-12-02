@@ -30,8 +30,12 @@ fn main() -> anyhow::Result<()> {
     )?;
     for mode in [IdentityMode::WithDiscordName, IdentityMode::RealNameOnly] {
         // No optional-font early return: the production view image must render.
-        let pdf =
-            attendance_export::to_pdf(&export, mode, &attendance_export::ReportHeader::default())?;
+        let pdf = attendance_export::to_pdf(
+            &export,
+            mode,
+            &attendance_export::ReportHeader::default(),
+            attendance_export::ReportStyle::Marks,
+        )?;
         anyhow::ensure!(
             pdf.starts_with(b"%PDF-") && pdf.windows(5).any(|b| b == b"%%EOF"),
             "invalid PDF envelope"

@@ -116,7 +116,7 @@ pub fn help_embed(display_name: &str) -> serenity::CreateEmbed {
 pub fn export_help_embed() -> serenity::CreateEmbed {
     serenity::CreateEmbed::new()
         .title("活動時間エクスポート ヘルプ")
-        .description("月単位の活動時間を、Discord表示名あり・本名のみのCSV/PDF/Excel（計6ファイル）で出力する。month は必須。通常は preview で本人だけに送信する。")
+        .description("月単位の活動時間を、Discord表示名あり・本名のみのCSV/PDF/Excel（計10ファイル）で出力する。month は必須。通常は preview で本人だけに送信する。")
         .field(
             "使い方",
             "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [department_course] [real_name] [role] [name_reading]`\n代・学年・学科・コース・本名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport importprofiles file:<CSV>`\n管理者が名前・Discord ID・学年のCSVを一括登録する。\n\n`/attendanceexport clearuserconfig`\n代・学年・学科・コース・本名・役割・名前の読みをすべて解除する。\n\n`/attendanceexport help`\nこのヘルプを表示する。",

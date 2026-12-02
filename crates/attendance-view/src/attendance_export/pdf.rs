@@ -6,7 +6,10 @@ use printpdf::{
     Point, Pt, TextItem,
 };
 
-use super::{ExportRow, IdentityMode, MonthlyExport, ReportHeader, activity_days, activity_mark};
+use super::{
+    ExportRow, IdentityMode, MonthlyExport, ReportHeader, ReportStyle, activity_days,
+    activity_mark, format_cell_duration,
+};
 
 pub(super) fn pdf_font_path() -> anyhow::Result<PathBuf> {
     if let Ok(path) = env::var("ATTENDANCE_PDF_FONT_PATH") {
@@ -226,6 +229,7 @@ fn add_pdf_table(
     font: &PdfFontHandle,
     top: f32,
     identity_mode: IdentityMode,
+    style: ReportStyle,
 ) {
     let page_width = 297.0_f32;
     let margin = 8.0_f32;
@@ -286,19 +290,27 @@ fn add_pdf_table(
             );
         }
         for (day_index, seconds) in row.daily_seconds.iter().enumerate() {
+            let text = match style {
+                ReportStyle::Marks => activity_mark(*seconds).to_owned(),
+                ReportStyle::Times => format_cell_duration(*seconds),
+            };
             add_pdf_text(
                 ops,
                 font,
-                activity_mark(*seconds),
+                text,
                 x_positions[day_index + 1] + 0.5,
                 centered_text_y(row_top, row_height, 6.3),
                 6.3,
             );
         }
+        let total_text = match style {
+            ReportStyle::Marks => activity_days(row).to_string(),
+            ReportStyle::Times => format_cell_duration(row.total_seconds),
+        };
         add_pdf_text(
             ops,
             font,
-            activity_days(row).to_string(),
+            total_text,
             x_positions[x_positions.len() - 2] + 1.0,
             centered_text_y(row_top, row_height, 6.3),
             6.3,
@@ -310,13 +322,14 @@ pub fn to_pdf(
     export: &MonthlyExport,
     identity_mode: IdentityMode,
     header: &ReportHeader,
+    style: ReportStyle,
 ) -> anyhow::Result<Vec<u8>> {
     let font_path = pdf_font_path()?;
     let font_bytes = std::fs::read(&font_path)
         .map_err(|error| anyhow::anyhow!("PDFフォントを読み込めない: {error}"))?;
     let parsed_font = ParsedFont::from_bytes(&font_bytes, 0, &mut Vec::new())
         .ok_or_else(|| anyhow::anyhow!("PDFフォントを解析できない"))?;
-    render_pdf(export, identity_mode, header, parsed_font)
+    render_pdf(export, identity_mode, header, style, parsed_font)
 }
 
 fn validate_text_glyphs(font: &ParsedFont, ops: &[Op]) -> anyhow::Result<()> {
@@ -343,6 +356,7 @@ fn render_pdf(
     export: &MonthlyExport,
     identity_mode: IdentityMode,
     header: &ReportHeader,
+    style: ReportStyle,
     parsed_font: ParsedFont,
 ) -> anyhow::Result<Vec<u8>> {
     let title = format!(
@@ -411,7 +425,15 @@ fn render_pdf(
             notice_y -= 5.0;
         }
         let table_top = if first_page { 178.0 } else { 185.0 };
-        add_pdf_table(&mut ops, export, rows, &font, table_top, identity_mode);
+        add_pdf_table(
+            &mut ops,
+            export,
+            rows,
+            &font,
+            table_top,
+            identity_mode,
+            style,
+        );
         // Check the actual rendered text, including headings, names and notes.
         // Never report a successful attachment whose text becomes .notdef boxes.
         validate_text_glyphs(&parsed_font, &ops)?;
@@ -477,6 +499,7 @@ mod tests {
             &export,
             IdentityMode::WithDiscordName,
             &ReportHeader::default(),
+            ReportStyle::Marks,
             test_font("0123456789-"),
         )
         .unwrap_err();
