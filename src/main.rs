@@ -79,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
             },
             event_handler: |ctx, event, _, data| Box::pin(async move {
                 discord_attendance_bot::panel::handle(ctx, event, data).await;
+                discord_attendance_bot::panel::handle_message(ctx, event, data).await;
                 Ok(())
             }),
             ..Default::default()
@@ -117,15 +118,27 @@ async fn main() -> anyhow::Result<()> {
                         guild_database_id,
                     );
                 }
+                let panel_management =
+                    std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                discord_attendance_bot::panel::housekeeping::spawn_housekeeping(
+                    ctx.clone(),
+                    database.clone(),
+                    guild_id,
+                    ready.user.id.get(),
+                    panel_management.clone(),
+                );
                 Ok(Data {
                     database, guild_id, application_id: ready.user.id.get(),
-                    panel_management: tokio::sync::Mutex::new(()),
+                    panel_management,
                 })
             })
         })
         .build();
 
-    let intents = serenity::GatewayIntents::empty();
+    // GUILD_MESSAGES delivers MessageCreate for the panel channel so the
+    // panel can be kept at the bottom. It is not a privileged intent and
+    // message content is never read.
+    let intents = serenity::GatewayIntents::GUILD_MESSAGES;
     let mut client = serenity::ClientBuilder::new(app_config.token, intents)
         .framework(framework)
         .await

@@ -18,7 +18,9 @@ pub struct Data {
     pub database: SqlitePool,
     pub guild_id: u64,
     pub application_id: u64,
-    pub panel_management: tokio::sync::Mutex<()>,
+    /// Serializes panel installation, relocation and cleanup. Shared with
+    /// the housekeeping task, which runs outside the framework.
+    pub panel_management: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 pub type Error = anyhow::Error;

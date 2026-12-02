@@ -389,6 +389,7 @@ async fn exit_corrects_automatic_end_and_repeated_exit_does_not_move_it() {
 struct FakeTransport {
     updates: std::collections::VecDeque<Result<(), super::manage::TransportError>>,
     calls: Vec<String>,
+    history: Vec<super::manage::MessageSummary>,
 }
 impl super::manage::Transport for FakeTransport {
     async fn update(
@@ -410,6 +411,25 @@ impl super::manage::Transport for FakeTransport {
     async fn delete(&mut self, location: Location) -> Result<(), super::manage::TransportError> {
         self.calls.push(format!("delete:{}", location.message_id));
         Ok(())
+    }
+    async fn messages_before(
+        &mut self,
+        channel: i64,
+        before_message_id: i64,
+        limit: u8,
+    ) -> Result<Vec<super::manage::MessageSummary>, super::manage::TransportError> {
+        self.calls.push(format!(
+            "messages_before:{channel}:{before_message_id}:{limit}"
+        ));
+        let mut page: Vec<_> = self
+            .history
+            .iter()
+            .copied()
+            .filter(|message| message.id < before_message_id)
+            .collect();
+        page.sort_by_key(|message| std::cmp::Reverse(message.id));
+        page.truncate(usize::from(limit));
+        Ok(page)
     }
 }
 
@@ -507,7 +527,7 @@ async fn discord_envelope_rejects_wrong_sources_and_component_types() {
         database: memory().await,
         guild_id: 1,
         application_id: 4,
-        panel_management: tokio::sync::Mutex::new(()),
+        panel_management: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
     let decode = |value| {
         serde_json::from_value::<poise::serenity_prelude::ComponentInteraction>(value).unwrap()
@@ -600,7 +620,7 @@ fn panel_permissions_and_two_explicit_buttons_are_fixed() {
 #[test]
 fn management_payload_permissions_fail_closed() {
     use poise::serenity_prelude::Permissions as P;
-    let bot = P::VIEW_CHANNEL | P::SEND_MESSAGES | P::EMBED_LINKS;
+    let bot = P::VIEW_CHANNEL | P::SEND_MESSAGES | P::EMBED_LINKS | P::READ_MESSAGE_HISTORY;
     let check = super::discord::check_permissions;
     assert!(check(Some(P::MANAGE_GUILD), Some(bot)).is_ok());
     assert!(check(Some(P::ADMINISTRATOR), Some(P::ADMINISTRATOR)).is_ok());
@@ -608,9 +628,159 @@ fn management_payload_permissions_fail_closed() {
         assert!(check(user, Some(bot)).is_err());
     }
     assert!(check(Some(P::MANAGE_GUILD), None).is_err());
-    for bit in [P::VIEW_CHANNEL, P::SEND_MESSAGES, P::EMBED_LINKS] {
+    for bit in [
+        P::VIEW_CHANNEL,
+        P::SEND_MESSAGES,
+        P::EMBED_LINKS,
+        P::READ_MESSAGE_HISTORY,
+    ] {
         assert!(check(Some(P::MANAGE_GUILD), Some(bot - bit)).is_err());
     }
+}
+
+#[test]
+fn snowflake_before_matches_discord_epoch_encoding() {
+    use super::manage::snowflake_before;
+    // The first instant of the Discord epoch has no earlier messages.
+    assert_eq!(snowflake_before(1_420_070_400), None);
+    assert_eq!(snowflake_before(0), None);
+    // One second after the epoch, the boundary is 1000 ms << 22.
+    assert_eq!(snowflake_before(1_420_070_401), Some(1_000 << 22));
+    // A message created exactly at the cutoff is not before it.
+    let cutoff = 1_700_000_000;
+    let boundary = snowflake_before(cutoff).unwrap();
+    let message_at_cutoff = ((cutoff * 1_000 - 1_420_070_400_000) << 22) + (1 << 22) - 1;
+    assert!(message_at_cutoff >= boundary);
+    let message_before_cutoff = ((cutoff * 1_000 - 1_420_070_400_000 - 1) << 22) + (1 << 22) - 1;
+    assert!(message_before_cutoff < boundary);
+}
+
+#[test]
+fn relocation_triggers_only_for_later_messages_in_the_panel_channel() {
+    let panel = source();
+    // A later message in the panel channel triggers.
+    assert!(super::should_relocate(panel, Some(1), 2, 4, 1));
+    // The panel itself, earlier messages, other channels, other guilds and
+    // direct messages do not.
+    assert!(!super::should_relocate(panel, Some(1), 2, 3, 1));
+    assert!(!super::should_relocate(panel, Some(1), 2, 2, 1));
+    assert!(!super::should_relocate(panel, Some(1), 9, 4, 1));
+    assert!(!super::should_relocate(panel, Some(9), 2, 4, 1));
+    assert!(!super::should_relocate(panel, None, 2, 4, 1));
+}
+
+#[tokio::test]
+async fn relocation_reposts_registers_and_deletes_the_old_panel() {
+    let pool = memory().await;
+    let mut http = FakeTransport::default();
+    let managed = super::manage::relocate(&pool, 1, &mut http)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(managed.location.message_id, 1000);
+    assert!(managed.enabled && managed.old_disabled);
+    assert_eq!(
+        http.calls,
+        ["create_disabled:2", "update:1000:true", "delete:3"]
+    );
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(managed.location));
+    // The old location no longer records; the new one does.
+    assert!(matches!(
+        record(&pool, &request(1, 10, Action::Join, 100)).await,
+        Err(RecordingError::InvalidPanel)
+    ));
+    record(
+        &pool,
+        &Request {
+            location: managed.location,
+            ..request(2, 10, Action::Join, 100)
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_deletes_only_unpinned_bot_messages_before_the_cutoff() {
+    use super::manage::{MessageSummary, cleanup_old_bot_messages};
+    let pool = memory().await;
+    // Cutoff whose snowflake boundary is 5000: IDs below 5000 are "old".
+    // (timestamp chosen so (t*1000 - epoch) << 22 lands above every test ID;
+    // the fake history is filtered by ID, so use a far-future cutoff and
+    // explicit IDs relative to the boundary instead.)
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    let old = |id: i64, author_id: i64, pinned: bool| MessageSummary {
+        id: boundary - id,
+        author_id,
+        pinned,
+    };
+    let mut http = FakeTransport {
+        history: vec![
+            old(1, 4, false),  // bot, old -> delete
+            old(2, 10, false), // another user, old -> keep
+            old(3, 4, true),   // bot, pinned -> keep
+            old(4, 99, false), // another bot, old -> keep
+            MessageSummary {
+                id: boundary + 5,
+                author_id: 4,
+                pinned: false,
+            }, // bot, today -> the scan never returns it
+        ],
+        ..Default::default()
+    };
+    let cleanup = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(cleanup.deleted, 1);
+    assert_eq!(cleanup.failed, 0);
+    assert!(!cleanup.panel_replaced);
+    assert!(
+        http.calls
+            .iter()
+            .any(|call| call == &format!("delete:{}", boundary - 1))
+    );
+    assert!(
+        !http
+            .calls
+            .iter()
+            .any(|call| call.starts_with("delete:") && call != &format!("delete:{}", boundary - 1))
+    );
+    // The registered panel (message 3, not in the scanned history) is intact.
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(source()));
+}
+
+#[tokio::test]
+async fn cleanup_replaces_an_old_panel_and_keeps_a_working_one() {
+    use super::manage::{MessageSummary, cleanup_old_bot_messages};
+    let pool = memory().await;
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    // Register a panel whose message ID predates the cutoff.
+    let old_panel = Location {
+        message_id: boundary - 10,
+        ..source()
+    };
+    register(&pool, old_panel).await.unwrap();
+    let mut http = FakeTransport {
+        history: vec![MessageSummary {
+            id: boundary - 10,
+            author_id: 4,
+            pinned: false,
+        }],
+        ..Default::default()
+    };
+    let cleanup = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert!(cleanup.panel_replaced);
+    let current = location(&pool, 1).await.unwrap().unwrap();
+    assert_eq!(current.message_id, 1000);
+    assert!(
+        http.calls
+            .iter()
+            .any(|call| call == &format!("delete:{}", boundary - 10))
+    );
 }
 
 struct FakeResponse {

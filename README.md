@@ -63,7 +63,7 @@
 
 BotはMessage Contentを読み取らないため、Privileged Gateway Intentsは不要です。必要なBot権限は次のとおりです。
 
-- 記録側の通常応答: View Channel、Send Messages、Embed Links
+- 記録側の通常応答: View Channel、Send Messages、Embed Links（パネル設置チャンネルでは、前日分の Bot メッセージ削除のために Read Message History も必要）
 - 表示側の通常応答と帳票: View Channel、Send Messages、Embed Links、Attach Files
 - ステータスTopicを使う場合のみ: 対象チャンネルのManage Channels
 
