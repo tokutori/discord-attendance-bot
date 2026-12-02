@@ -5,14 +5,14 @@
 中央サービス型のマルチGuild SaaS、多言語対応、給与・法定勤怠管理を目的とした製品ではありません。法令上の勤怠・賃金計算に使用する場合は、必要な要件を別途確認してください。
 
 記録用 `discord-attendance-bot` と表示用 `attendance-view` を別プロセス・別 Discord Application として実行します。
-表示側は SQLite を readonly で参照し、CSV/PDF・ステータス表示の停止や再起動が記録側を停止させません。
+表示側は SQLite を readonly で参照し、CSV・PDF・Excel出力・ステータス表示の停止や再起動が記録側を停止させません。
 設定・更新手順は [分離設計と起動手順](docs/process-separation.md) を参照してください。
 
 ## 主な機能
 
 - 活動の開始、終了、再開、修正、削除、取り消し
 - 日本語のephemeral Embedによる本人向け応答
-- 月別集計とCSV・PDF出力
+- 月別集計とCSV・PDF・Excel出力
 - SQLiteの所有者制約、区間重複防止、WAL競合対策
 - 設定可能なタイムゾーンと自動終了時刻
 - Activity／チャンネルTopicを、無効・人数のみ・名前表示から選択
@@ -36,7 +36,7 @@
 - `/attendance help`
 - `/attendance panel`（管理者が実行チャンネルへ共用 join・exit ボタンを設置）
 - `/attendanceview export month [mode] [confirm_public] [format]`
-- `/attendanceexport userconfig [generation] [school_year] [real_name] [role] [name_reading]`
+- `/attendanceexport userconfig [generation] [school_year] [department_course] [real_name] [role] [name_reading]`
 - `/attendanceexport importprofiles file:<CSV>`（管理者が名前・Discord ID・学年のCSVを一括登録）
 - `/attendanceexport clearuserconfig`
 - `/attendanceexport help`
@@ -146,19 +146,19 @@ ActivityはBotの共有Presenceであり、担当GuildやTopicの閲覧権限に
 
 ## 個人情報と削除
 
-DBにはDiscord user ID、履歴上の表示名、活動時刻、任意の備考、任意の本名・役割・代・学年・名前の読みを保存します。運用者はDBとバックアップへのアクセスを制限し、利用者へ保存目的と保持期間を説明してください。
+DBにはDiscord user ID、履歴上の表示名、活動時刻、任意の備考、任意の氏名・役割・代・学年・学科・コース・名前の読みを保存します。運用者はDBとバックアップへのアクセスを制限し、利用者へ保存目的と保持期間を説明してください。
 
-- `/attendanceexport clearuserconfig`: 本名などのプロフィール情報だけを解除します。
+- `/attendanceexport clearuserconfig`: 氏名などのプロフィール情報だけを解除します。
 - `/attendance erase confirmation:DELETE`: 本人の全セッション、変更履歴、確認要求、自動終了イベント、プロフィールを稼働DBから物理削除します。
 - 通常の`/attendance delete`は取り消し可能にするため論理削除です。
 
 完全消去後も、保持期間内のバックアップや、過去にDiscordへ公開したCSV・PDFには情報が残り得ます。運用者はバックアップ保持期限とDiscord上の削除手順を定めてください。
 
-月次exportは `format:csv` でCSVのみ、既定の `format:all` でCSV・PDFを出力します。各ファイルを別メッセージで送り、CSVの送信後にPDFを生成します。PDFの失敗・サイズ超過は他のファイルの送信を妨げません。結果はファイルごとに本人へ通知し、再実行時には送信済みファイルが重複する場合があります。個別添付上限に加え、リクエスト全体の25 MiB制限への余裕を確保するため、ファイル当たり24 MiBを上限とします。
+月次exportは `format:csv` でCSVのみ、`format:excel` でExcelのみ、既定の `format:all` でCSV・PDF・Excelを出力します。各ファイルを別メッセージで送り、CSVの送信後にPDF・Excelを生成します。PDFの失敗・サイズ超過は他のファイルの送信を妨げません。結果はファイルごとに本人へ通知し、再実行時には送信済みファイルが重複する場合があります。個別添付上限に加え、リクエスト全体の25 MiB制限への余裕を確保するため、ファイル当たり24 MiBを上限とします。
 
 PDFは見出し・氏名・注記など、実際に描画する文字の字形をフォントで検査します。未対応の文字があるPDFは送信せず、対応フォントの設定を案内します。Windowsでも日本語用フォントが必要です。
 
-月次exportは既定で`preview`となり、実行者だけへ送信します。`publish`では全員分の本名と活動時間を公開するため、`confirm_public:true`の明示指定が必要で、実行を監査ログへ記録します。
+月次exportは既定で`preview`となり、実行者だけへ送信します。`publish`では全員分の氏名と活動時間を公開するため、`confirm_public:true`の明示指定が必要で、実行を監査ログへ記録します。
 
 ## バックアップ
 
@@ -215,7 +215,7 @@ cargo run --locked --release --bin attendance-maintenance -- verify attendance.d
 - `attendance_changes`: 取り消し可能な変更履歴
 - `pending_attendance_actions`: edit、delete、revertの確認要求
 - `attendance_auto_end_events`: 自動終了・通知・訂正状態
-- `attendance_user_profiles`: 任意の代、本名、役割、名前の読み
+- `attendance_user_profiles`: 任意の代、氏名、役割、名前の読み
 
 所有者を含む複合外部キー、同一ユーザーの区間重複を防ぐtrigger、`BEGIN IMMEDIATE`相当のwrite transaction、busy timeoutを使用します。詳細仕様は[仕様書](./SPECIFICATION.html)を参照してください。
 
