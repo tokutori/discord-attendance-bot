@@ -258,6 +258,21 @@ fn build_monthly_export_in(
     })
 }
 
+/// Report mark for a day: ◯ when activity was recorded, blank otherwise.
+/// PDF and Excel use this form-style display; CSV keeps numeric durations.
+pub fn activity_mark(seconds: i64) -> &'static str {
+    if seconds > 0 { "◯" } else { "" }
+}
+
+/// Number of days in the month with recorded activity (the ◯ count shown
+/// in the report total column).
+pub fn activity_days(row: &ExportRow) -> usize {
+    row.daily_seconds
+        .iter()
+        .filter(|&&seconds| seconds > 0)
+        .count()
+}
+
 pub fn format_cell_duration(seconds: i64) -> String {
     if seconds <= 0 {
         return String::new();

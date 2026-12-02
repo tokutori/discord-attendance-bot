@@ -6,7 +6,7 @@ use printpdf::{
     Point, Pt, TextItem,
 };
 
-use super::{ExportRow, IdentityMode, MonthlyExport, ReportHeader, format_cell_duration};
+use super::{ExportRow, IdentityMode, MonthlyExport, ReportHeader, activity_days, activity_mark};
 
 pub(super) fn pdf_font_path() -> anyhow::Result<PathBuf> {
     if let Ok(path) = env::var("ATTENDANCE_PDF_FONT_PATH") {
@@ -110,9 +110,6 @@ fn wrap_pdf_text(value: &str, max_width_pt: f32, font_size: f32) -> Vec<String> 
 
 fn user_info_parts(row: &ExportRow, identity_mode: IdentityMode) -> Vec<String> {
     let mut parts = Vec::new();
-    if let Some(generation) = row.generation {
-        parts.push(format!("{generation}代"));
-    }
     if let Some(school_year) = row.school_year {
         parts.push(format!("{school_year}年"));
     }
@@ -120,12 +117,6 @@ fn user_info_parts(row: &ExportRow, identity_mode: IdentityMode) -> Vec<String> 
         parts.push(department_course.to_owned());
     }
     parts.push(identity_mode.name(row).to_owned());
-    if identity_mode == IdentityMode::WithDiscordName {
-        parts.push(format!("Discord: {}", row.display_name));
-    }
-    if let Some(role) = row.role.as_deref() {
-        parts.push(format!("（{role}）"));
-    }
     parts
 }
 
@@ -298,7 +289,7 @@ fn add_pdf_table(
             add_pdf_text(
                 ops,
                 font,
-                format_cell_duration(*seconds),
+                activity_mark(*seconds),
                 x_positions[day_index + 1] + 0.5,
                 centered_text_y(row_top, row_height, 6.3),
                 6.3,
@@ -307,7 +298,7 @@ fn add_pdf_table(
         add_pdf_text(
             ops,
             font,
-            format_cell_duration(row.total_seconds),
+            activity_days(row).to_string(),
             x_positions[x_positions.len() - 2] + 1.0,
             centered_text_y(row_top, row_height, 6.3),
             6.3,
@@ -493,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn wraps_long_userconfig_identity_without_losing_generation_name_or_role() {
+    fn wraps_long_userconfig_identity_without_losing_school_year_or_name() {
         let real_name =
             "非常に長い本名を持つ帳票確認用ユーザー山田太郎第二確認用氏名文字列佐藤花子";
         let role = "出席管理システム運用責任者兼会計監査担当";
@@ -511,13 +502,10 @@ mod tests {
         };
 
         let layout = layout_user_info(&row, IdentityMode::WithDiscordName, 48.0, 8.0);
-        assert!(layout.lines.len() > 3);
+        assert!(layout.lines.len() > 1);
         assert!(layout.font_size >= 3.0);
         assert!(layout.line_height * layout.lines.len() as f32 <= 8.0 - 1.2);
-        assert_eq!(
-            layout.lines.concat(),
-            format!("17代2年{real_name}Discord: Discord表示名（{role}）")
-        );
+        assert_eq!(layout.lines.concat(), format!("2年{real_name}"));
         assert!(!layout.lines.iter().any(|line| line.contains('…')));
         assert!(!layout.lines.iter().any(|line| line.contains("9876543210")));
 

@@ -1,14 +1,7 @@
 use chrono::Datelike;
 use rust_xlsxwriter::{Color, Format, FormatPattern, Workbook};
 
-use super::{IdentityMode, MonthlyExport, ReportHeader};
-
-/// Excel stores times as fractions of a day, so a duration in seconds becomes
-/// `seconds / 86400`. Negative values cannot be displayed as times and are
-/// clamped to zero, matching the CSV/PDF duration formatting.
-fn seconds_to_day_fraction(seconds: i64) -> f64 {
-    seconds.max(0) as f64 / 86_400.0
-}
+use super::{IdentityMode, MonthlyExport, ReportHeader, activity_days, activity_mark};
 
 pub fn to_xlsx(
     export: &MonthlyExport,
@@ -21,7 +14,6 @@ pub fn to_xlsx(
         .set_pattern(FormatPattern::Solid)
         .set_foreground_color(Color::RGB(0xD9E1F2))
         .set_background_color(Color::RGB(0xD9E1F2));
-    let time_format = Format::new().set_num_format("[h]:mm");
 
     let sheet_name = format!("{}-{:02}", export.year_month.year, export.year_month.month);
     let worksheet = workbook.add_worksheet();
@@ -67,55 +59,34 @@ pub fn to_xlsx(
 
     for (row_index, row) in export.rows.iter().enumerate() {
         let sheet_row = TABLE_HEADER_ROW + 1 + row_index as u32;
-        if let Some(generation) = row.generation {
-            worksheet.write_number(sheet_row, 0, generation as f64)?;
-        }
         if let Some(school_year) = row.school_year {
-            worksheet.write_number(sheet_row, 1, school_year as f64)?;
+            worksheet.write_number(sheet_row, 0, school_year as f64)?;
         }
         worksheet.write_string(
             sheet_row,
-            2,
+            1,
             row.department_course.as_deref().unwrap_or_default(),
         )?;
         // Strings are stored as string cells, never formulas, so values
         // starting with `=` stay literal without CSV-style sanitizing.
-        worksheet.write_string(sheet_row, 3, identity_mode.name(row))?;
-        worksheet.write_string(sheet_row, 4, row.role.as_deref().unwrap_or_default())?;
-        let mut column = 5_u16;
-        if identity_mode == IdentityMode::WithDiscordName {
-            worksheet.write_string(sheet_row, column, &row.display_name)?;
-            column += 1;
-        }
+        worksheet.write_string(sheet_row, 2, identity_mode.name(row))?;
+        let mut column = identity_columns;
         for seconds in &row.daily_seconds {
-            worksheet.write_number_with_format(
-                sheet_row,
-                column,
-                seconds_to_day_fraction(*seconds),
-                &time_format,
-            )?;
+            let mark = activity_mark(*seconds);
+            if !mark.is_empty() {
+                worksheet.write_string(sheet_row, column, mark)?;
+            }
             column += 1;
         }
-        worksheet.write_number_with_format(
-            sheet_row,
-            total_column,
-            seconds_to_day_fraction(row.total_seconds),
-            &time_format,
-        )?;
+        worksheet.write_number(sheet_row, total_column, activity_days(row) as f64)?;
     }
 
     worksheet.set_column_width(0, 6)?;
-    worksheet.set_column_width(1, 6)?;
-    worksheet.set_column_width(2, 24)?;
-    worksheet.set_column_width(3, 20)?;
-    worksheet.set_column_width(4, 16)?;
-    let mut column = 5_u16;
-    if identity_mode == IdentityMode::WithDiscordName {
-        worksheet.set_column_width(column, 20)?;
-        column += 1;
-    }
+    worksheet.set_column_width(1, 24)?;
+    worksheet.set_column_width(2, 20)?;
+    let mut column = identity_columns;
     for _ in &export.dates {
-        worksheet.set_column_width(column, 6)?;
+        worksheet.set_column_width(column, 4)?;
         column += 1;
     }
     worksheet.set_column_width(total_column, 8)?;
@@ -162,14 +133,6 @@ mod tests {
             }],
             notices,
         }
-    }
-
-    #[test]
-    fn seconds_convert_to_day_fractions() {
-        assert_eq!(seconds_to_day_fraction(0), 0.0);
-        assert_eq!(seconds_to_day_fraction(3600), 1.0 / 24.0);
-        assert_eq!(seconds_to_day_fraction(86_400), 1.0);
-        assert_eq!(seconds_to_day_fraction(-1), 0.0);
     }
 
     #[test]
