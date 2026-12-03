@@ -98,6 +98,16 @@ pub struct Managed {
 /// Caller serializes management requests with a management-only mutex.
 /// No SQLite transaction spans a network request. Registration's commit is the
 /// cutoff: clicks from the old location are rejected after that commit.
+///
+/// Failure and recovery semantics (#38): when activation of a replacement
+/// panel fails, the registration is rolled back to the previous panel and
+/// the new message is removed, so the previous panel keeps recording. When
+/// a transport result is unknown (timeout after the request was sent), the
+/// same rollback runs; a possibly-enabled orphan is deleted on a best-effort
+/// basis and is never registered, so it cannot accept clicks. After a
+/// process restart, startup re-runs installation for the registered
+/// location, which re-enables a panel left disabled and recreates it only
+/// when Discord reports the message as missing.
 pub async fn install(
     pool: &SqlitePool,
     guild_id: i64,
@@ -133,16 +143,37 @@ pub async fn install(
         let _ = transport.delete(location).await;
         return Err(error.into());
     }
-    let enabled = transport.update(location, true).await.is_ok();
-    let old_disabled = match old.filter(|p| *p != location && p.application_id == application_id) {
-        Some(old) => transport.update(old, false).await.is_ok(),
-        None => true,
-    };
-    Ok(Managed {
-        location,
-        enabled,
-        old_disabled,
-    })
+    let previous = old.filter(|p| *p != location && p.application_id == application_id);
+    match transport.update(location, true).await {
+        Ok(()) => {
+            let old_disabled = match previous {
+                Some(old) => transport.update(old, false).await.is_ok(),
+                None => true,
+            };
+            Ok(Managed {
+                location,
+                enabled: true,
+                old_disabled,
+            })
+        }
+        Err(error) => match previous {
+            // Activation failed: hand the registration back to the previous
+            // panel and remove the new message, so the previous panel keeps
+            // working instead of both panels ending up unusable (#38).
+            Some(old) => {
+                let _ = store::register(pool, old).await;
+                let _ = transport.delete(location).await;
+                Err(error.into())
+            }
+            // No previous panel to protect: stay registered but disabled and
+            // report it, so a later retry can enable the same message.
+            None => Ok(Managed {
+                location,
+                enabled: false,
+                old_disabled: true,
+            }),
+        },
+    }
 }
 
 /// Moves the registered panel to the bottom of its own channel: a new panel
@@ -167,14 +198,21 @@ pub async fn relocate(
         let _ = transport.delete(location).await;
         return Err(error.into());
     }
-    let enabled = transport.update(location, true).await.is_ok();
+    if let Err(error) = transport.update(location, true).await {
+        // Activation failed: restore the old panel's registration and remove
+        // the new message. The old panel is neither deleted nor disabled, so
+        // recording from it keeps working (#38).
+        let _ = store::register(pool, old).await;
+        let _ = transport.delete(location).await;
+        return Err(error.into());
+    }
     let old_disabled = match transport.delete(old).await {
         Ok(()) => true,
         Err(_) => transport.update(old, false).await.is_ok(),
     };
     Ok(Some(Managed {
         location,
-        enabled,
+        enabled: true,
         old_disabled,
     }))
 }
@@ -188,6 +226,10 @@ pub struct Cleanup {
     /// Whether the registered panel itself predated the cutoff and was
     /// replaced with a fresh panel at the bottom of the channel.
     pub panel_replaced: bool,
+    /// Whether replacing the panel failed. The registered panel is kept
+    /// (and excluded from deletion) in that case, so recording keeps
+    /// working and the next cleanup retries the replacement.
+    pub panel_replace_failed: bool,
 }
 
 /// Deletes this application's messages in the panel channel that were
@@ -228,15 +270,27 @@ pub async fn cleanup_old_bot_messages(
         cursor = oldest;
     }
     let panel_is_old = targets.iter().any(|message| message.id == panel.message_id);
+    // The registered panel message is only ever removed by a successful
+    // replacement; when replacement fails it stays registered and usable.
+    let mut keep_panel_message = false;
     if panel_is_old {
         // Replace before deleting so the channel never loses its panel.
         // `relocate` deletes the old panel message itself.
-        if let Some(managed) = relocate(pool, guild_id, transport).await? {
-            cleanup.panel_replaced = managed.old_disabled;
+        match relocate(pool, guild_id, transport).await {
+            Ok(Some(_)) => {
+                cleanup.panel_replaced = true;
+                keep_panel_message = true;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                cleanup.panel_replace_failed = true;
+                keep_panel_message = true;
+                tracing::error!(%error, "パネルの置換に失敗したため、既存パネルを維持する");
+            }
         }
     }
     for target in targets {
-        if panel_is_old && target.id == panel.message_id {
+        if keep_panel_message && target.id == panel.message_id {
             continue;
         }
         let location = Location {
