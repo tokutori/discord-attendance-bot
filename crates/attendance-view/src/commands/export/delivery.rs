@@ -11,6 +11,8 @@ pub(super) enum ExportFormat {
     All,
     #[name = "csv"]
     Csv,
+    #[name = "pdf"]
+    Pdf,
     #[name = "excel"]
     Excel,
 }
@@ -149,6 +151,7 @@ where
         let included = match format {
             ExportFormat::All => true,
             ExportFormat::Csv => kind.is_csv(),
+            ExportFormat::Pdf => kind.is_pdf(),
             ExportFormat::Excel => kind.is_excel(),
         };
         if !included {
@@ -205,6 +208,29 @@ mod tests {
         .await;
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|(_, result)| result.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn pdf_only_generates_only_pdf() {
+        let results = deliver(
+            ExportFormat::Pdf,
+            100,
+            |kind| async move {
+                assert!(kind.is_pdf());
+                Ok(vec![1])
+            },
+            |_, _| async { Ok(()) },
+        )
+        .await;
+        assert_eq!(
+            results,
+            vec![
+                (FileKind::PdfWithDiscord, Ok(())),
+                (FileKind::PdfRealName, Ok(())),
+                (FileKind::PdfTimeWithDiscord, Ok(())),
+                (FileKind::PdfTimeRealName, Ok(())),
+            ]
+        );
     }
 
     #[tokio::test]

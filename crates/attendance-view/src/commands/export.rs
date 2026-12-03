@@ -39,7 +39,7 @@ pub async fn export(
     #[description = "publishで氏名を公開することを確認した場合のみ true"] confirm_public: Option<
         bool,
     >,
-    #[description = "出力形式（all: CSV・PDF・Excel、csv: CSVのみ、excel: Excelのみ。既定値 all）"]
+    #[description = "出力形式（all: CSV・PDF・Excel、csv: CSVのみ、pdf: PDFのみ、excel: Excelのみ。既定値 all）"]
     format: Option<ExportFormat>,
     #[description = "帳票ヘッダのプロジェクト名（未指定時は環境設定）"]
     #[max_length = 100]
@@ -201,7 +201,7 @@ pub async fn export(
         description.push_str(&format!("{}: {status}\n", kind.suffix()));
     }
     description.push_str(
-        "\n再実行時は送信済みファイルの重複に注意。CSVのみ取得する場合は format:csv、Excelのみ取得する場合は format:excel を指定する。",
+        "\n再実行時は送信済みファイルの重複に注意。CSVのみ取得する場合は format:csv、PDFのみ取得する場合は format:pdf、Excelのみ取得する場合は format:excel を指定する。",
     );
     if !export.notices.is_empty() {
         description.push_str("\n\n注記:\n");
@@ -364,7 +364,7 @@ mod tests {
                 .iter()
                 .map(|c| c.name.as_str())
                 .collect::<Vec<_>>(),
-            ["all", "csv", "excel"]
+            ["all", "csv", "pdf", "excel"]
         );
         for subcommand in command.subcommands {
             assert!(
