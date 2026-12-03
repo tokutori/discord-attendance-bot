@@ -199,7 +199,10 @@ CREATE TABLE attendance_panels (
     guild_id INTEGER PRIMARY KEY,
     channel_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
-    application_id INTEGER NOT NULL
+    application_id INTEGER NOT NULL,
+    -- Snowflake boundary up to which the daily cleanup has fully scanned
+    -- the channel; the next cleanup only scans newer history (#43).
+    cleanup_watermark INTEGER
 );
 
 -- No session FK: deleting a session must never enable replay of an old click.

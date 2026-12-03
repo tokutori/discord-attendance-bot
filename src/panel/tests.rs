@@ -388,6 +388,7 @@ async fn exit_corrects_automatic_end_and_repeated_exit_does_not_move_it() {
 #[derive(Default)]
 struct FakeTransport {
     updates: std::collections::VecDeque<Result<(), super::manage::TransportError>>,
+    delete_results: std::collections::VecDeque<Result<(), super::manage::TransportError>>,
     calls: Vec<String>,
     history: Vec<super::manage::MessageSummary>,
 }
@@ -410,7 +411,7 @@ impl super::manage::Transport for FakeTransport {
     }
     async fn delete(&mut self, location: Location) -> Result<(), super::manage::TransportError> {
         self.calls.push(format!("delete:{}", location.message_id));
-        Ok(())
+        self.delete_results.pop_front().unwrap_or(Ok(()))
     }
     async fn messages_before(
         &mut self,
@@ -478,22 +479,26 @@ async fn failed_registration_cleans_disabled_orphan_and_preserves_old_panel() {
 }
 
 #[tokio::test]
-async fn replacement_revokes_old_even_when_http_updates_fail_and_retry_repairs_new() {
+async fn replacement_failure_keeps_old_panel_usable_and_retry_completes_the_move() {
     use super::manage::{TransportError, install};
     let pool = memory().await;
     let mut http = FakeTransport::default();
-    http.updates
-        .extend([Err(TransportError::Failed), Err(TransportError::Failed)]);
-    let result = install(&pool, 1, 9, 4, &mut http).await.unwrap();
-    assert!(!result.enabled && !result.old_disabled);
-    assert!(matches!(
-        record(&pool, &request(1, 10, Action::Join, 100)).await,
-        Err(RecordingError::InvalidPanel)
-    ));
+    http.updates.push_back(Err(TransportError::Failed));
+    // Activation of the replacement fails: the move is rejected as a whole
+    // and the old panel keeps recording (#38).
+    assert!(install(&pool, 1, 9, 4, &mut http).await.is_err());
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(source()));
+    record(&pool, &request(1, 10, Action::Join, 100))
+        .await
+        .unwrap();
+    // A retry performs the move and the new location records.
     http.calls.clear();
-    assert!(install(&pool, 1, 9, 4, &mut http).await.unwrap().enabled);
-    assert_eq!(http.calls, ["update:1000:true"]);
-    // Registration is usable regardless of old-message cleanup.
+    let result = install(&pool, 1, 9, 4, &mut http).await.unwrap();
+    assert!(result.enabled);
+    assert_eq!(
+        http.calls,
+        ["create_disabled:9", "update:1000:true", "update:3:false"]
+    );
     record(
         &pool,
         &Request {
@@ -748,6 +753,171 @@ async fn cleanup_deletes_only_unpinned_bot_messages_before_the_cutoff() {
     );
     // The registered panel (message 3, not in the scanned history) is intact.
     assert_eq!(location(&pool, 1).await.unwrap(), Some(source()));
+}
+
+#[tokio::test]
+async fn relocate_activation_failure_keeps_the_old_panel_registered_and_enabled() {
+    use super::manage::{TransportError, relocate};
+    let pool = memory().await;
+    let mut http = FakeTransport::default();
+    // The new panel's activation fails.
+    http.updates.push_back(Err(TransportError::Failed));
+    assert!(relocate(&pool, 1, &mut http).await.is_err());
+    // Registration still points at the old panel (message 3), the new
+    // message was removed, and the old one was never deleted or disabled.
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(source()));
+    assert_eq!(
+        http.calls,
+        ["create_disabled:2", "update:1000:true", "delete:1000"]
+    );
+}
+
+#[tokio::test]
+async fn install_activation_failure_restores_the_previous_panel() {
+    use super::manage::{TransportError, install};
+    let pool = memory().await;
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::Failed));
+    // Moving the panel to another channel (9) fails at activation.
+    assert!(install(&pool, 1, 9, 4, &mut http).await.is_err());
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(source()));
+    assert_eq!(
+        http.calls,
+        ["create_disabled:9", "update:1000:true", "delete:1000"]
+    );
+}
+
+#[tokio::test]
+async fn cleanup_keeps_the_registered_panel_when_replacement_fails() {
+    use super::manage::{MessageSummary, TransportError, cleanup_old_bot_messages};
+    let pool = memory().await;
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    let old_panel = Location {
+        message_id: boundary - 10,
+        ..source()
+    };
+    register(&pool, old_panel).await.unwrap();
+    let mut http = FakeTransport {
+        history: vec![
+            MessageSummary {
+                id: boundary - 10,
+                author_id: 4,
+                pinned: false,
+            },
+            MessageSummary {
+                id: boundary - 1,
+                author_id: 4,
+                pinned: false,
+            },
+        ],
+        ..Default::default()
+    };
+    http.updates.push_back(Err(TransportError::Failed));
+    let cleanup = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert!(!cleanup.panel_replaced);
+    assert!(cleanup.panel_replace_failed);
+    // The other old bot message is still cleaned up...
+    assert_eq!(cleanup.deleted, 1);
+    // ...but the registered panel message is not deleted and stays registered.
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(old_panel));
+    assert!(
+        !http
+            .calls
+            .iter()
+            .any(|call| call == &format!("delete:{}", boundary - 10))
+    );
+}
+
+#[tokio::test]
+async fn cleanup_watermark_bounds_the_next_scan_to_new_history() {
+    use super::manage::{MessageSummary, cleanup_old_bot_messages};
+    let pool = memory().await;
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    // A long-lived channel: 150 old bot messages below the first boundary.
+    let mut history: Vec<MessageSummary> = (1..=150)
+        .map(|offset| MessageSummary {
+            id: boundary - offset,
+            author_id: 4,
+            pinned: false,
+        })
+        .collect();
+    let mut http = FakeTransport {
+        history: history.clone(),
+        ..Default::default()
+    };
+    let first = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(first.deleted, 150);
+    let first_scan_calls = http
+        .calls
+        .iter()
+        .filter(|call| call.starts_with("messages_before"))
+        .count();
+    assert_eq!(first_scan_calls, 2);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        Some(boundary)
+    );
+
+    // Next day: three new bot messages above the watermark. The fake
+    // history still holds the deleted ones, as Discord's would not, but
+    // the watermark must bound paging to a single page and exclude them.
+    history.extend([10, 20, 30].into_iter().map(|offset| MessageSummary {
+        id: boundary + offset,
+        author_id: 4,
+        pinned: false,
+    }));
+    http.history = history;
+    http.calls.clear();
+    let second = cleanup_old_bot_messages(&pool, 1, 4, cutoff + 86_400, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(second.deleted, 3);
+    let second_scan_calls = http
+        .calls
+        .iter()
+        .filter(|call| call.starts_with("messages_before"))
+        .count();
+    assert_eq!(second_scan_calls, 1);
+}
+
+#[tokio::test]
+async fn cleanup_watermark_does_not_advance_when_a_deletion_fails() {
+    use super::manage::{MessageSummary, TransportError, cleanup_old_bot_messages};
+    let pool = memory().await;
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    let mut http = FakeTransport {
+        history: vec![MessageSummary {
+            id: boundary - 1,
+            author_id: 4,
+            pinned: false,
+        }],
+        ..Default::default()
+    };
+    http.delete_results.push_back(Err(TransportError::Failed));
+    let first = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(first.failed, 1);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
+    );
+    // The next run rescans the same range and deletes the message.
+    let second = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(second.deleted, 1);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        Some(boundary)
+    );
 }
 
 #[tokio::test]

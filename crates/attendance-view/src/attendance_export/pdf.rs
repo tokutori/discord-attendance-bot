@@ -306,7 +306,7 @@ fn add_pdf_table(
             add_pdf_text(
                 ops,
                 font,
-                school_year.to_string(),
+                format!("{school_year}年"),
                 x_positions[0] + 1.0,
                 centered_text_y(row_top, row_height, 7.0),
                 7.0,

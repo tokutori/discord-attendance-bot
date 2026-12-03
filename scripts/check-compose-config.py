@@ -21,7 +21,8 @@ VIEW = {
     "DISCORD_VIEW_TOKEN", "DISCORD_CORE_APPLICATION_ID", "ATTENDANCE_STATUS_MODE",
     "ATTENDANCE_STATUS_CHANNEL_ID", "ATTENDANCE_STATUS_REFRESH_SECONDS",
     "ATTENDANCE_PDF_FONT_PATH", "ATTENDANCE_STATUS_CHANNEL_ID_TEST",
-    "ATTENDANCE_STATUS_CHANNEL_ID_RELEASE",
+    "ATTENDANCE_STATUS_CHANNEL_ID_RELEASE", "ATTENDANCE_PROJECT_NAME",
+    "ATTENDANCE_REPORTER_NAME", "ATTENDANCE_TA_NAME",
 }
 
 
@@ -56,7 +57,9 @@ def main():
             "DISCORD_CORE_APPLICATION_ID=2\nDISCORD_GUILD_ID=3\n"
             "ATTENDANCE_TIMEZONE=UTC\nATTENDANCE_AUTO_END_TIME=disabled\n"
             "ATTENDANCE_STATUS_MODE=names\nATTENDANCE_STATUS_CHANNEL_ID=4\n"
-            "ATTENDANCE_STATUS_REFRESH_SECONDS=120\nUNRELATED_VALUE=dummy\n",
+            "ATTENDANCE_STATUS_REFRESH_SECONDS=120\n"
+            "ATTENDANCE_PROJECT_NAME=dummy-project\nATTENDANCE_REPORTER_NAME=dummy-reporter\n"
+            "ATTENDANCE_TA_NAME=dummy-ta\nUNRELATED_VALUE=dummy\n",
         ]
         for sample in samples:
             dummy.write_text(sample, encoding="utf-8")
@@ -90,6 +93,10 @@ def main():
                 assert view["ATTENDANCE_STATUS_MODE"] == "names"
                 assert view["ATTENDANCE_STATUS_CHANNEL_ID"] == "4"
                 assert view["ATTENDANCE_STATUS_REFRESH_SECONDS"] == "120"
+                assert view["ATTENDANCE_PROJECT_NAME"] == "dummy-project"
+                assert view["ATTENDANCE_REPORTER_NAME"] == "dummy-reporter"
+                assert view["ATTENDANCE_TA_NAME"] == "dummy-ta"
+                assert "ATTENDANCE_PROJECT_NAME" not in core
             volumes = services["view"]["volumes"]
             assert len(volumes) == 1 and volumes[0]["target"] == "/data"
             assert volumes[0]["type"] == "volume" and volumes[0]["read_only"]

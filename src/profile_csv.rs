@@ -66,52 +66,113 @@ fn find_column(headers: &[String], aliases: &[&str]) -> Option<usize> {
 
 /// Splits CSV text into records, honouring quoted fields. Returns each
 /// record with the 1-based line number at which it starts.
-fn records(text: &str) -> Vec<(usize, Vec<String>)> {
-    let mut output = Vec::new();
+///
+/// Quoting follows RFC 4180 strictly: a double quote may only open a field
+/// at its first character, a quoted field ends at its closing quote
+/// (a doubled quote inside is a literal quote), and only a comma, line
+/// ending, or padding spaces may follow a closing quote. A quote anywhere
+/// else, or a quoted field that is never closed, makes the whole record an
+/// error instead of being silently reinterpreted.
+fn records(text: &str) -> Vec<(usize, Result<Vec<String>, String>)> {
+    #[derive(PartialEq)]
+    enum State {
+        FieldStart,
+        Unquoted,
+        Quoted,
+        AfterQuote,
+    }
+
+    let mut output: Vec<(usize, Result<Vec<String>, String>)> = Vec::new();
     let mut record: Vec<String> = Vec::new();
     let mut field = String::new();
-    let mut in_quotes = false;
+    let mut state = State::FieldStart;
+    let mut error: Option<String> = None;
     let mut line = 1_usize;
     let mut record_line = 1_usize;
     let mut chars = text.chars().peekable();
     let mut touched = false;
+
+    fn end_field(record: &mut Vec<String>, field: &mut String, state: &mut State) {
+        record.push(std::mem::take(field));
+        *state = State::FieldStart;
+    }
+
     while let Some(character) = chars.next() {
-        match character {
-            '"' if in_quotes && chars.peek() == Some(&'"') => {
+        let is_newline = character == '\r' || character == '\n';
+        if is_newline && state != State::Quoted {
+            if character == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
-                field.push('"');
             }
-            '"' => {
-                in_quotes = !in_quotes;
-                touched = true;
-            }
-            ',' if !in_quotes => {
-                record.push(std::mem::take(&mut field));
-                touched = true;
-            }
-            '\r' | '\n' if !in_quotes => {
-                if character == '\r' && chars.peek() == Some(&'\n') {
-                    chars.next();
+            line += 1;
+            end_field(&mut record, &mut field, &mut state);
+            let finished = std::mem::take(&mut record);
+            output.push((
+                record_line,
+                match error.take() {
+                    Some(message) => Err(message),
+                    None => Ok(finished),
+                },
+            ));
+            record_line = line;
+            touched = false;
+            continue;
+        }
+        touched = true;
+        match state {
+            State::FieldStart => match character {
+                '"' => state = State::Quoted,
+                ',' => end_field(&mut record, &mut field, &mut state),
+                _ => {
+                    field.push(character);
+                    state = State::Unquoted;
                 }
-                line += 1;
-                record.push(std::mem::take(&mut field));
-                output.push((record_line, std::mem::take(&mut record)));
-                record_line = line;
-                touched = false;
-            }
-            '\n' if in_quotes => {
-                line += 1;
-                field.push(character);
-            }
-            _ => {
-                field.push(character);
-                touched = true;
-            }
+            },
+            State::Unquoted => match character {
+                '"' => {
+                    if error.is_none() {
+                        error = Some("引用符はフィールドの先頭でのみ使用できる".to_owned());
+                    }
+                    field.push(character);
+                }
+                ',' => end_field(&mut record, &mut field, &mut state),
+                _ => field.push(character),
+            },
+            State::Quoted => match character {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => state = State::AfterQuote,
+                '\n' => {
+                    line += 1;
+                    field.push(character);
+                }
+                _ => field.push(character),
+            },
+            State::AfterQuote => match character {
+                ',' => end_field(&mut record, &mut field, &mut state),
+                ' ' | '\t' => {}
+                _ => {
+                    if error.is_none() {
+                        error = Some("引用符を閉じた後に文字が続いている".to_owned());
+                    }
+                    field.push(character);
+                }
+            },
         }
     }
-    if touched || !field.is_empty() || !record.is_empty() {
+    if state == State::Quoted && error.is_none() {
+        error = Some("引用符が閉じられていない".to_owned());
+    }
+    if touched || !field.is_empty() || !record.is_empty() || error.is_some() {
         record.push(field);
-        output.push((record_line, record));
+        output.push((
+            record_line,
+            match error {
+                Some(message) => Err(message),
+                None => Ok(record),
+            },
+        ));
     }
     output
 }
@@ -154,6 +215,10 @@ pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
     let Some((_, header)) = all.first() else {
         return Err("CSVが空である".into());
     };
+    let header = match header {
+        Ok(header) => header,
+        Err(message) => return Err(format!("見出し行のCSV構文が不正である: {message}")),
+    };
     let headers: Vec<String> = header.iter().map(|cell| normalize_header(cell)).collect();
     let name_column = find_column(&headers, NAME_HEADERS)
         .ok_or_else(|| "名前の列（名前／氏名／name）が見つからない".to_string())?;
@@ -167,6 +232,16 @@ pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
     let mut parsed = ParsedProfileCsv::default();
     let mut seen: Vec<i64> = Vec::new();
     for (line, record) in all.iter().skip(1) {
+        let record = match record {
+            Ok(record) => record,
+            Err(message) => {
+                parsed.errors.push(ProfileCsvError {
+                    line: *line,
+                    message: format!("CSV構文が不正である: {message}"),
+                });
+                continue;
+            }
+        };
         if record.iter().all(|cell| cell.trim().is_empty()) {
             continue;
         }
@@ -238,6 +313,42 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn quote_inside_an_unquoted_field_is_a_syntax_error() {
+        // Regression test for #39: this used to be read as user id 1234.
+        let csv = "名前,Discord ID,学年\n山田,12\"34\",2\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert!(parsed.rows.is_empty());
+        assert_eq!(parsed.errors.len(), 1);
+        assert_eq!(parsed.errors[0].line, 2);
+        assert!(parsed.errors[0].message.contains("引用符"));
+    }
+
+    #[test]
+    fn unterminated_quote_is_a_syntax_error() {
+        let csv = "名前,Discord ID,学年\n\"山田太郎,123,2\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert!(parsed.rows.is_empty());
+        assert_eq!(parsed.errors.len(), 1);
+        assert!(parsed.errors[0].message.contains("閉じられていない"));
+    }
+
+    #[test]
+    fn characters_after_a_closing_quote_are_a_syntax_error() {
+        let csv = "名前,Discord ID,学年\n\"山田\"太郎,123,2\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert!(parsed.rows.is_empty());
+        assert_eq!(parsed.errors.len(), 1);
+    }
+
+    #[test]
+    fn escaped_quotes_and_embedded_commas_still_parse() {
+        let csv = "名前,Discord ID,学年\n\"山田\"\"太郎\",123,2\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert!(parsed.errors.is_empty());
+        assert_eq!(parsed.rows[0].real_name, "山田\"太郎");
     }
 
     #[test]

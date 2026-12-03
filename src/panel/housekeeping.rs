@@ -54,12 +54,18 @@ pub async fn cleanup_once(
     match manage::cleanup_old_bot_messages(database, guild, application, cutoff, &mut transport)
         .await
     {
-        Ok(cleanup) if cleanup.deleted > 0 || cleanup.failed > 0 || cleanup.panel_replaced => {
+        Ok(cleanup)
+            if cleanup.deleted > 0
+                || cleanup.failed > 0
+                || cleanup.panel_replaced
+                || cleanup.panel_replace_failed =>
+        {
             tracing::info!(
                 guild_id,
                 deleted = cleanup.deleted,
                 failed = cleanup.failed,
                 panel_replaced = cleanup.panel_replaced,
+                panel_replace_failed = cleanup.panel_replace_failed,
                 "cleaned previous-day bot messages from the panel channel"
             );
         }
