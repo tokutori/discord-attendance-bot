@@ -95,6 +95,39 @@ pub async fn location(pool: &SqlitePool, guild_id: i64) -> Result<Option<Locatio
         .await
 }
 
+pub async fn cleanup_watermark(
+    pool: &SqlitePool,
+    guild_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    let row: Option<(Option<i64>,)> =
+        sqlx::query_as("SELECT cleanup_watermark FROM attendance_panels WHERE guild_id = ?")
+            .bind(guild_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(watermark,)| watermark))
+}
+
+pub async fn clear_cleanup_watermark(pool: &SqlitePool, guild_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE attendance_panels SET cleanup_watermark = NULL WHERE guild_id = ?")
+        .bind(guild_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_cleanup_watermark(
+    pool: &SqlitePool,
+    guild_id: i64,
+    watermark: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE attendance_panels SET cleanup_watermark = ? WHERE guild_id = ?")
+        .bind(watermark)
+        .bind(guild_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Called only after Discord has created a disabled message. No HTTP in this tx.
 pub async fn register(pool: &SqlitePool, location: Location) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO attendance_panels (guild_id,channel_id,message_id,application_id) VALUES (?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id,message_id=excluded.message_id,application_id=excluded.application_id")

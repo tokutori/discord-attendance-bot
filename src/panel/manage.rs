@@ -146,6 +146,11 @@ pub async fn install(
     let previous = old.filter(|p| *p != location && p.application_id == application_id);
     match transport.update(location, true).await {
         Ok(()) => {
+            if previous.is_some_and(|old| old.channel_id != channel_id) {
+                // The watermark describes the previous channel's history;
+                // the new channel needs one full scan first (#43).
+                store::clear_cleanup_watermark(pool, guild_id).await?;
+            }
             let old_disabled = match previous {
                 Some(old) => transport.update(old, false).await.is_ok(),
                 None => true,
@@ -249,9 +254,17 @@ pub async fn cleanup_old_bot_messages(
     let Some(panel) = store::location(pool, guild_id).await? else {
         return Ok(cleanup);
     };
-    let Some(mut cursor) = snowflake_before(cutoff_timestamp) else {
+    let Some(boundary) = snowflake_before(cutoff_timestamp) else {
         return Ok(cleanup);
     };
+    // The stored watermark is the boundary a previous cleanup fully
+    // scanned: messages below it are known to hold no remaining targets,
+    // so a normal run only scans the newest day of history (#43). The
+    // watermark advances only after a complete scan with no failed
+    // deletion, so an interrupted or partially failed run rescans the
+    // same range next time and no target is permanently skipped.
+    let watermark = store::cleanup_watermark(pool, guild_id).await?;
+    let mut cursor = boundary;
     // Collect every target before deleting anything: paging is driven by
     // message IDs, and deleting mid-scan could disturb the page sequence.
     let mut targets: Vec<MessageSummary> = Vec::new();
@@ -264,10 +277,15 @@ pub async fn cleanup_old_bot_messages(
         };
         let full_page = page.len() >= 100;
         targets.extend(deletable_bot_messages(&page, application_id));
-        if !full_page || oldest >= cursor {
+        if !full_page || oldest >= cursor || watermark.is_some_and(|mark| oldest <= mark) {
             break;
         }
         cursor = oldest;
+    }
+    // Messages at or below the watermark were handled by an earlier run;
+    // only strictly newer ones can still be targets.
+    if let Some(mark) = watermark {
+        targets.retain(|message| message.id > mark);
     }
     let panel_is_old = targets.iter().any(|message| message.id == panel.message_id);
     // The registered panel message is only ever removed by a successful
@@ -301,6 +319,9 @@ pub async fn cleanup_old_bot_messages(
             Ok(()) | Err(TransportError::MissingMessage) => cleanup.deleted += 1,
             Err(_) => cleanup.failed += 1,
         }
+    }
+    if cleanup.failed == 0 && !cleanup.panel_replace_failed {
+        store::set_cleanup_watermark(pool, guild_id, boundary).await?;
     }
     Ok(cleanup)
 }
