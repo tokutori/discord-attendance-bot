@@ -229,25 +229,41 @@ pub async fn importprofiles(
         }
     };
     let now = Utc::now().timestamp();
-    let mut registered = 0_usize;
-    for row in &parsed.rows {
-        repository::upsert_user_profile(
-            &ctx.data().database,
-            guild_id,
-            row.user_id,
-            repository::UserProfileUpdate {
-                generation: None,
-                school_year: Some(row.school_year),
-                department_course: row.department_course.as_deref(),
-                real_name: Some(&row.real_name),
-                role: None,
-                name_reading: None,
-            },
-            now,
+    let updates: Vec<(i64, repository::UserProfileUpdate<'_>)> = parsed
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.user_id,
+                repository::UserProfileUpdate {
+                    generation: None,
+                    school_year: Some(row.school_year),
+                    department_course: row.department_course.as_deref(),
+                    real_name: Some(&row.real_name),
+                    role: None,
+                    name_reading: None,
+                },
+            )
+        })
+        .collect();
+    // The batch is atomic: a database error leaves every profile unchanged
+    // instead of silently registering only the rows before the failure.
+    if let Err(error) =
+        repository::upsert_user_profiles_batch(&ctx.data().database, guild_id, &updates, now).await
+    {
+        tracing::error!(%error, "CSV一括登録のDB更新に失敗した");
+        ctx.send(
+            CreateReply::default()
+                .embed(presentation::error_embed(
+                    "登録に失敗した",
+                    "データベースエラーのため、プロフィールは1件も登録していない。時間をおいて再実行してほしい。",
+                ))
+                .ephemeral(true),
         )
         .await?;
-        registered += 1;
+        return Ok(());
     }
+    let registered = parsed.rows.len();
     let mut message = format!(
         "{}件のプロフィールを登録した。氏名・学年・学科・コース（列がある場合）を更新し、代・役割・名前の読みは変更していない。",
         registered

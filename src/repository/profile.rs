@@ -10,6 +10,19 @@ pub async fn upsert_user_profile(
     update: UserProfileUpdate<'_>,
     now: i64,
 ) -> Result<UserProfile, sqlx::Error> {
+    upsert_user_profile_on(pool, guild_id, user_id, update, now).await
+}
+
+async fn upsert_user_profile_on<'e, E>(
+    executor: E,
+    guild_id: i64,
+    user_id: i64,
+    update: UserProfileUpdate<'_>,
+    now: i64,
+) -> Result<UserProfile, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query_as(
         "INSERT INTO attendance_user_profiles (
             guild_id, user_id, generation, school_year, department_course, real_name, role, name_reading, created_at, updated_at
@@ -34,8 +47,24 @@ pub async fn upsert_user_profile(
     .bind(update.name_reading)
     .bind(now)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
+}
+
+/// Applies a batch of profile updates atomically: either every update is
+/// committed or none of them is. Used by the CSV bulk import so a database
+/// error midway can never leave a silently partial registration (#39).
+pub async fn upsert_user_profiles_batch(
+    pool: &SqlitePool,
+    guild_id: i64,
+    updates: &[(i64, UserProfileUpdate<'_>)],
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    let mut transaction = pool.begin().await?;
+    for (user_id, update) in updates {
+        upsert_user_profile_on(&mut *transaction, guild_id, *user_id, *update, now).await?;
+    }
+    transaction.commit().await
 }
 
 pub async fn delete_user_profile(
@@ -69,6 +98,99 @@ mod tests {
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn batch_import_is_atomic_when_a_row_fails() {
+        let pool = test_pool().await;
+        let long_name = "あ".repeat(101);
+        let updates = [
+            (
+                10,
+                UserProfileUpdate {
+                    generation: None,
+                    school_year: Some(2),
+                    department_course: None,
+                    real_name: Some("山田太郎"),
+                    role: None,
+                    name_reading: None,
+                },
+            ),
+            (
+                11,
+                UserProfileUpdate {
+                    generation: None,
+                    school_year: Some(3),
+                    department_course: None,
+                    real_name: Some(&long_name),
+                    role: None,
+                    name_reading: None,
+                },
+            ),
+        ];
+        // The second row violates the real_name length CHECK, so the whole
+        // batch must roll back: the first row may not remain registered.
+        assert!(
+            upsert_user_profiles_batch(&pool, 1, &updates, 100)
+                .await
+                .is_err()
+        );
+        assert!(get_user_profile(&pool, 1, 10).await.unwrap().is_none());
+        assert!(get_user_profile(&pool, 1, 11).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_import_applies_every_row_and_preserves_other_fields() {
+        let pool = test_pool().await;
+        upsert_user_profile(
+            &pool,
+            1,
+            10,
+            UserProfileUpdate {
+                generation: Some(7),
+                school_year: None,
+                department_course: None,
+                real_name: None,
+                role: Some("代表"),
+                name_reading: None,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let updates = [
+            (
+                10,
+                UserProfileUpdate {
+                    generation: None,
+                    school_year: Some(2),
+                    department_course: Some("機械科学コース"),
+                    real_name: Some("山田太郎"),
+                    role: None,
+                    name_reading: None,
+                },
+            ),
+            (
+                11,
+                UserProfileUpdate {
+                    generation: None,
+                    school_year: Some(3),
+                    department_course: None,
+                    real_name: Some("佐藤花子"),
+                    role: None,
+                    name_reading: None,
+                },
+            ),
+        ];
+        upsert_user_profiles_batch(&pool, 1, &updates, 100)
+            .await
+            .unwrap();
+        let first = get_user_profile(&pool, 1, 10).await.unwrap().unwrap();
+        assert_eq!(first.generation, Some(7));
+        assert_eq!(first.role.as_deref(), Some("代表"));
+        assert_eq!(first.school_year, Some(2));
+        assert_eq!(first.real_name.as_deref(), Some("山田太郎"));
+        assert!(get_user_profile(&pool, 1, 11).await.unwrap().is_some());
     }
 
     #[tokio::test]
