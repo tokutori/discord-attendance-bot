@@ -40,7 +40,11 @@ pub trait Transport {
     ) -> impl Future<Output = Result<(), TransportError>> + Send;
     /// Returns up to `limit` messages with an ID below `before_message_id`,
     /// newest first. The default fails closed: a transport that cannot scan
-    /// history must not let cleanup guess at message IDs.
+    /// history must not let cleanup guess at message IDs. Implementations
+    /// must return `Err` when history cannot be read (for example when the
+    /// READ_MESSAGE_HISTORY permission is missing): an empty page is only
+    /// legitimate at the start of a channel's history, and cleanup treats
+    /// an empty page as a completed scan (#43).
     fn messages_before(
         &mut self,
         _channel_id: i64,
@@ -93,6 +97,13 @@ pub struct Managed {
     pub location: Location,
     pub enabled: bool,
     pub old_disabled: bool,
+    /// Whether the previous panel message is confirmed gone. `false` when
+    /// a previous message remains in its channel, either disabled (its
+    /// buttons reject clicks because it is no longer registered) or not.
+    /// Cleanup uses this to distinguish "deleted" from "merely disabled":
+    /// a message that remains is retried by a later cleanup instead of
+    /// being treated as processed (#43).
+    pub old_deleted: bool,
 }
 
 /// Caller serializes management requests with a management-only mutex.
@@ -104,10 +115,15 @@ pub struct Managed {
 /// the new message is removed, so the previous panel keeps recording. When
 /// a transport result is unknown (timeout after the request was sent), the
 /// same rollback runs; a possibly-enabled orphan is deleted on a best-effort
-/// basis and is never registered, so it cannot accept clicks. After a
-/// process restart, startup re-runs installation for the registered
-/// location, which re-enables a panel left disabled and recreates it only
-/// when Discord reports the message as missing.
+/// basis and is never registered, so it cannot accept clicks. If the
+/// rollback itself fails, the new message is NOT deleted — the database
+/// may still point at it — and the database error is returned instead of
+/// being mistaken for a successful recovery.
+///
+/// Recovery after a process stops mid-switch is manual: startup does not
+/// re-run installation. An administrator runs `/attendance panel` in the
+/// same channel, which re-enables the registered panel through this
+/// function, or recreates it when Discord reports the message as missing.
 pub async fn install(
     pool: &SqlitePool,
     guild_id: i64,
@@ -125,6 +141,7 @@ pub async fn install(
                     location,
                     enabled: true,
                     old_disabled: true,
+                    old_deleted: true,
                 });
             }
             Err(TransportError::MissingMessage) => (),
@@ -159,6 +176,8 @@ pub async fn install(
                 location,
                 enabled: true,
                 old_disabled,
+                // The previous message is disabled, never deleted here.
+                old_deleted: previous.is_none(),
             })
         }
         Err(error) => match previous {
@@ -166,7 +185,18 @@ pub async fn install(
             // panel and remove the new message, so the previous panel keeps
             // working instead of both panels ending up unusable (#38).
             Some(old) => {
-                let _ = store::register(pool, old).await;
+                if let Err(rollback) = store::register(pool, old).await {
+                    // The registration may still point at the new panel, so
+                    // deleting it could remove the registered panel. Surface
+                    // the failure instead of reporting a recovery that did
+                    // not happen (#38).
+                    tracing::error!(
+                        %rollback,
+                        activation_error = %error,
+                        "パネルの登録を旧パネルへ戻せなかった。新パネルは削除しない"
+                    );
+                    return Err(rollback.into());
+                }
                 let _ = transport.delete(location).await;
                 Err(error.into())
             }
@@ -176,6 +206,7 @@ pub async fn install(
                 location,
                 enabled: false,
                 old_disabled: true,
+                old_deleted: true,
             }),
         },
     }
@@ -207,18 +238,31 @@ pub async fn relocate(
         // Activation failed: restore the old panel's registration and remove
         // the new message. The old panel is neither deleted nor disabled, so
         // recording from it keeps working (#38).
-        let _ = store::register(pool, old).await;
+        if let Err(rollback) = store::register(pool, old).await {
+            // The registration may still point at the new panel, so deleting
+            // it could remove the registered panel. Surface the failure
+            // instead of reporting a recovery that did not happen (#38).
+            tracing::error!(
+                %rollback,
+                activation_error = %error,
+                "パネルの登録を旧パネルへ戻せなかった。新パネルは削除しない"
+            );
+            return Err(rollback.into());
+        }
         let _ = transport.delete(location).await;
         return Err(error.into());
     }
-    let old_disabled = match transport.delete(old).await {
-        Ok(()) => true,
-        Err(_) => transport.update(old, false).await.is_ok(),
+    // Deletion and deactivation are distinct outcomes (#43): a message that
+    // could only be disabled still exists and is not confirmed gone.
+    let (old_disabled, old_deleted) = match transport.delete(old).await {
+        Ok(()) => (true, true),
+        Err(_) => (transport.update(old, false).await.is_ok(), false),
     };
     Ok(Some(Managed {
         location,
         enabled: true,
         old_disabled,
+        old_deleted,
     }))
 }
 
@@ -226,7 +270,10 @@ pub async fn relocate(
 pub struct Cleanup {
     /// Non-panel bot messages deleted by this run.
     pub deleted: usize,
-    /// Bot messages that could not be deleted (already gone counts as deleted).
+    /// Bot messages that could not be deleted (already gone counts as
+    /// deleted). Includes a replaced panel whose old message could not be
+    /// confirmed deleted; such a run does not advance the watermark, so
+    /// the message is retried by the next cleanup (#43).
     pub failed: usize,
     /// Whether the registered panel itself predated the cutoff and was
     /// replaced with a fresh panel at the bottom of the channel.
@@ -262,12 +309,19 @@ pub async fn cleanup_old_bot_messages(
     // so a normal run only scans the newest day of history (#43). The
     // watermark advances only after a complete scan with no failed
     // deletion, so an interrupted or partially failed run rescans the
-    // same range next time and no target is permanently skipped.
+    // same range next time and no target is permanently skipped. A scan
+    // error aborts the run before anything is deleted, so an unprocessed
+    // range is never skipped either.
     let watermark = store::cleanup_watermark(pool, guild_id).await?;
     let mut cursor = boundary;
     // Collect every target before deleting anything: paging is driven by
     // message IDs, and deleting mid-scan could disturb the page sequence.
     let mut targets: Vec<MessageSummary> = Vec::new();
+    // A pinned message of this application is never deleted, but it is
+    // still a target once unpinned. While one remains in the scanned
+    // range the watermark must not advance past it, or a later unpin
+    // would leave it permanently out of scan range (#43).
+    let mut pinned_target_remains = false;
     loop {
         let page = transport
             .messages_before(panel.channel_id, cursor, 100)
@@ -276,6 +330,9 @@ pub async fn cleanup_old_bot_messages(
             break;
         };
         let full_page = page.len() >= 100;
+        pinned_target_remains |= page
+            .iter()
+            .any(|message| message.author_id == application_id && message.pinned);
         targets.extend(deletable_bot_messages(&page, application_id));
         if !full_page || oldest >= cursor || watermark.is_some_and(|mark| oldest <= mark) {
             break;
@@ -295,9 +352,16 @@ pub async fn cleanup_old_bot_messages(
         // Replace before deleting so the channel never loses its panel.
         // `relocate` deletes the old panel message itself.
         match relocate(pool, guild_id, transport).await {
-            Ok(Some(_)) => {
+            Ok(Some(managed)) => {
                 cleanup.panel_replaced = true;
                 keep_panel_message = true;
+                if !managed.old_deleted {
+                    // The old message still exists (at best disabled).
+                    // Count it as an unconfirmed deletion so the watermark
+                    // does not advance and the next cleanup retries it
+                    // as an ordinary target (#43).
+                    cleanup.failed += 1;
+                }
             }
             Ok(None) => {}
             Err(error) => {
@@ -320,7 +384,7 @@ pub async fn cleanup_old_bot_messages(
             Err(_) => cleanup.failed += 1,
         }
     }
-    if cleanup.failed == 0 && !cleanup.panel_replace_failed {
+    if cleanup.failed == 0 && !cleanup.panel_replace_failed && !pinned_target_remains {
         store::set_cleanup_watermark(pool, guild_id, boundary).await?;
     }
     Ok(cleanup)

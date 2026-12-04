@@ -74,14 +74,28 @@ pub async fn panel(ctx: Context<'_>) -> Result<(), Error> {
 /// the panel only when it lands in the panel channel after the current
 /// panel message. Messages at or before the panel (including the panel
 /// itself, and triggers already overtaken by a relocation) change nothing.
+///
+/// Messages authored by this application never trigger a relocation. The
+/// application only posts panel messages in this channel, and a panel it
+/// created must not move the panel again: when activation of a replacement
+/// panel fails, the registration rolls back to the previous panel, so the
+/// replacement's (newer) message ID would otherwise satisfy the rule when
+/// its creation event is processed afterwards and chain another relocation
+/// (#38). The check uses the author ID, which the gateway supplies without
+/// the MESSAGE_CONTENT intent, and does not depend on which message is
+/// currently registered. Other bots' messages are not the application's
+/// own panels, so they still trigger relocation like any user post.
 pub fn should_relocate(
     panel: store::Location,
     guild_id: Option<u64>,
     channel_id: u64,
     message_id: u64,
+    author_id: u64,
     data_guild_id: u64,
+    application_id: u64,
 ) -> bool {
-    guild_id == Some(data_guild_id)
+    author_id != application_id
+        && guild_id == Some(data_guild_id)
         && i64::try_from(channel_id).is_ok_and(|id| id == panel.channel_id)
         && i64::try_from(message_id).is_ok_and(|id| id > panel.message_id)
 }
@@ -103,7 +117,9 @@ pub async fn handle_message(ctx: &serenity::Context, event: &serenity::FullEvent
         new_message.guild_id.map(|id| id.get()),
         new_message.channel_id.get(),
         new_message.id.get(),
+        new_message.author.id.get(),
         data.guild_id,
+        data.application_id,
     ) {
         return;
     }
@@ -118,7 +134,9 @@ pub async fn handle_message(ctx: &serenity::Context, event: &serenity::FullEvent
         new_message.guild_id.map(|id| id.get()),
         new_message.channel_id.get(),
         new_message.id.get(),
+        new_message.author.id.get(),
         data.guild_id,
+        data.application_id,
     ) {
         return;
     }

@@ -54,10 +54,19 @@ pub fn to_xlsx(
         )?;
     }
 
+    // The school year stays a number so it can still be sorted and
+    // filtered numerically; the number format renders it as 「2年」 like
+    // the PDF form, instead of a bare "2" (#41).
+    let school_year_format = Format::new().set_num_format("0\"年\"");
     for (row_index, row) in export.rows.iter().enumerate() {
         let sheet_row = TABLE_HEADER_ROW + 1 + row_index as u32;
         if let Some(school_year) = row.school_year {
-            worksheet.write_number(sheet_row, 0, school_year as f64)?;
+            worksheet.write_number_with_format(
+                sheet_row,
+                0,
+                school_year as f64,
+                &school_year_format,
+            )?;
         }
         worksheet.write_string(
             sheet_row,
@@ -188,6 +197,97 @@ mod tests {
             assert!(xlsx.starts_with(b"PK"));
             assert!(xlsx.len() > 1_000);
         }
+    }
+
+    fn zip_entry(xlsx: &[u8], name: &str) -> String {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(xlsx)).unwrap();
+        let mut entry = archive.by_name(name).unwrap();
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    /// Extracts the `<c ...>...</c>` element for a cell reference from sheet XML.
+    fn cell_element(sheet_xml: &str, reference: &str) -> Option<String> {
+        let marker = format!("r=\"{reference}\"");
+        let start = sheet_xml.find(&marker)?;
+        let open_start = sheet_xml[..start].rfind("<c ")?;
+        let end = sheet_xml[start..].find("</c>")? + start + "</c>".len();
+        Some(sheet_xml[open_start..end].to_owned())
+    }
+
+    fn attribute(element: &str, name: &str) -> Option<String> {
+        let marker = format!(" {name}=\"");
+        let start = element.find(&marker)? + marker.len();
+        let end = element[start..].find('"')? + start;
+        Some(element[start..end].to_owned())
+    }
+
+    /// Resolves a cell style index (`s` attribute) to its number format
+    /// code through styles.xml.
+    fn number_format_code(styles_xml: &str, style_index: &str) -> Option<String> {
+        let index: usize = style_index.parse().ok()?;
+        let xfs_start = styles_xml.find("<cellXfs")?;
+        let xfs_end = styles_xml[xfs_start..].find("</cellXfs>")? + xfs_start;
+        let xf = styles_xml[xfs_start..xfs_end]
+            .split("<xf ")
+            .nth(index + 1)?;
+        let format_id = attribute(&format!("<xf {xf}"), "numFmtId")?;
+        if let Ok(id) = format_id.parse::<u32>() {
+            // Built-in formats below 164 have no custom formatCode entry;
+            // only the custom 「年」 format is relevant here.
+            if id < 164 {
+                return None;
+            }
+        }
+        let numfmts_start = styles_xml.find("<numFmts")?;
+        let numfmts_end = styles_xml[numfmts_start..].find("</numFmts>")? + numfmts_start;
+        for entry in styles_xml[numfmts_start..numfmts_end].split("<numFmt ") {
+            let entry = format!("<numFmt {entry}");
+            if attribute(&entry, "numFmtId").as_deref() == Some(format_id.as_str()) {
+                return attribute(&entry, "formatCode");
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn school_year_cell_is_numeric_with_a_year_number_format() {
+        let xlsx = to_xlsx(
+            &sample_export(Vec::new()),
+            IdentityMode::WithDiscordName,
+            &ReportHeader::default(),
+            ReportStyle::Marks,
+        )
+        .unwrap();
+        let sheet = zip_entry(&xlsx, "xl/worksheets/sheet1.xml");
+        let styles = zip_entry(&xlsx, "xl/styles.xml");
+        // The first data row is Excel row 7 (header block + table header).
+        let cell = cell_element(&sheet, "A7").expect("school year cell exists");
+        // The stored value is the number 2, not the string "2年".
+        assert!(cell.contains("<v>2</v>"), "cell: {cell}");
+        assert!(!cell.contains("t=\"s\""), "cell: {cell}");
+        // Its style resolves to the custom numeric format 0"年".
+        let style = attribute(&cell, "s").expect("school year cell has a style");
+        let code = number_format_code(&styles, &style).expect("custom number format");
+        assert!(code.contains('年'), "format code: {code}");
+        assert!(code.starts_with('0'), "format code: {code}");
+    }
+
+    #[test]
+    fn unregistered_school_year_writes_no_year_cell() {
+        let mut export = sample_export(Vec::new());
+        export.rows[0].school_year = None;
+        let xlsx = to_xlsx(
+            &export,
+            IdentityMode::WithDiscordName,
+            &ReportHeader::default(),
+            ReportStyle::Marks,
+        )
+        .unwrap();
+        let sheet = zip_entry(&xlsx, "xl/worksheets/sheet1.xml");
+        assert!(cell_element(&sheet, "A7").is_none());
     }
 
     #[test]

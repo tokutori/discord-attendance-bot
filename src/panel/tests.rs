@@ -391,6 +391,9 @@ struct FakeTransport {
     delete_results: std::collections::VecDeque<Result<(), super::manage::TransportError>>,
     calls: Vec<String>,
     history: Vec<super::manage::MessageSummary>,
+    history_calls: usize,
+    /// 1-based index of the `messages_before` call that fails, if any.
+    fail_history_on_call: Option<usize>,
 }
 impl super::manage::Transport for FakeTransport {
     async fn update(
@@ -422,6 +425,10 @@ impl super::manage::Transport for FakeTransport {
         self.calls.push(format!(
             "messages_before:{channel}:{before_message_id}:{limit}"
         ));
+        self.history_calls += 1;
+        if self.fail_history_on_call == Some(self.history_calls) {
+            return Err(super::manage::TransportError::Failed);
+        }
         let mut page: Vec<_> = self
             .history
             .iter()
@@ -663,15 +670,38 @@ fn snowflake_before_matches_discord_epoch_encoding() {
 #[test]
 fn relocation_triggers_only_for_later_messages_in_the_panel_channel() {
     let panel = source();
-    // A later message in the panel channel triggers.
-    assert!(super::should_relocate(panel, Some(1), 2, 4, 1));
+    // A later message by a user in the panel channel triggers.
+    assert!(super::should_relocate(panel, Some(1), 2, 4, 10, 1, 4));
+    // Another bot's later message also triggers: only this application's
+    // own posts are excluded.
+    assert!(super::should_relocate(panel, Some(1), 2, 4, 99, 1, 4));
     // The panel itself, earlier messages, other channels, other guilds and
     // direct messages do not.
-    assert!(!super::should_relocate(panel, Some(1), 2, 3, 1));
-    assert!(!super::should_relocate(panel, Some(1), 2, 2, 1));
-    assert!(!super::should_relocate(panel, Some(1), 9, 4, 1));
-    assert!(!super::should_relocate(panel, Some(9), 2, 4, 1));
-    assert!(!super::should_relocate(panel, None, 2, 4, 1));
+    assert!(!super::should_relocate(panel, Some(1), 2, 3, 10, 1, 4));
+    assert!(!super::should_relocate(panel, Some(1), 2, 2, 10, 1, 4));
+    assert!(!super::should_relocate(panel, Some(1), 9, 4, 10, 1, 4));
+    assert!(!super::should_relocate(panel, Some(9), 2, 4, 10, 1, 4));
+    assert!(!super::should_relocate(panel, None, 2, 4, 10, 1, 4));
+}
+
+#[test]
+fn own_panel_posts_never_trigger_relocation_even_after_a_rollback() {
+    // #38 regression: relocation posts replacement panel B (message 1000),
+    // its activation fails and the registration rolls back to panel A
+    // (message 3). B's creation event is only processed afterwards. B is
+    // newer than A, so an ID-only rule would relocate again and chain;
+    // the author rule must exclude it because the application posted B.
+    let panel_a = source();
+    assert!(!super::should_relocate(panel_a, Some(1), 2, 1000, 4, 1, 4));
+    // The same holds while B is still the registered panel (its event
+    // arriving during the switch, processed after registration moved).
+    let panel_b = Location {
+        message_id: 1000,
+        ..source()
+    };
+    assert!(!super::should_relocate(panel_b, Some(1), 2, 1000, 4, 1, 4));
+    // A genuine user post after the rollback still moves the panel.
+    assert!(super::should_relocate(panel_a, Some(1), 2, 1001, 10, 1, 4));
 }
 
 #[tokio::test]
@@ -784,6 +814,230 @@ async fn install_activation_failure_restores_the_previous_panel() {
     assert_eq!(
         http.calls,
         ["create_disabled:9", "update:1000:true", "delete:1000"]
+    );
+}
+
+#[tokio::test]
+async fn rollback_failure_keeps_the_new_panel_and_surfaces_a_database_error() {
+    use super::manage::{ManagementError, TransportError, relocate};
+    let pool = memory().await;
+    // Registration writes to the old location (message 3) fail, so the
+    // rollback after a failed activation cannot complete.
+    sqlx::query("CREATE TRIGGER dummy_failure BEFORE UPDATE ON attendance_panels WHEN NEW.message_id = 3 BEGIN SELECT RAISE(ABORT,'dummy'); END").execute(&pool).await.unwrap();
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::Failed));
+    let error = relocate(&pool, 1, &mut http).await.unwrap_err();
+    // The failure is reported as the database error it is, not swallowed
+    // as a successful rollback (#38).
+    assert!(matches!(error, ManagementError::Database(_)));
+    // The registration still points at the new panel, and the new message
+    // was NOT deleted: the database may point at it.
+    let current = location(&pool, 1).await.unwrap().unwrap();
+    assert_eq!(current.message_id, 1000);
+    assert_eq!(http.calls, ["create_disabled:2", "update:1000:true"]);
+}
+
+#[tokio::test]
+async fn install_rollback_failure_keeps_the_new_panel_and_surfaces_a_database_error() {
+    use super::manage::{ManagementError, TransportError, install};
+    let pool = memory().await;
+    sqlx::query("CREATE TRIGGER dummy_failure BEFORE UPDATE ON attendance_panels WHEN NEW.message_id = 3 BEGIN SELECT RAISE(ABORT,'dummy'); END").execute(&pool).await.unwrap();
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::Failed));
+    let error = install(&pool, 1, 9, 4, &mut http).await.unwrap_err();
+    assert!(matches!(error, ManagementError::Database(_)));
+    let current = location(&pool, 1).await.unwrap().unwrap();
+    assert_eq!(current.channel_id, 9);
+    assert_eq!(current.message_id, 1000);
+    assert_eq!(http.calls, ["create_disabled:9", "update:1000:true"]);
+}
+
+#[tokio::test]
+async fn cleanup_history_failure_aborts_without_deleting_or_advancing_the_watermark() {
+    use super::manage::{MessageSummary, cleanup_old_bot_messages};
+    let pool = memory().await;
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    // Failure on the first page: nothing is deleted, the error surfaces,
+    // and the range is not treated as scanned (#43).
+    let mut http = FakeTransport {
+        history: vec![MessageSummary {
+            id: boundary - 1,
+            author_id: 4,
+            pinned: false,
+        }],
+        fail_history_on_call: Some(1),
+        ..Default::default()
+    };
+    assert!(
+        cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+            .await
+            .is_err()
+    );
+    assert!(!http.calls.iter().any(|call| call.starts_with("delete:")));
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
+    );
+
+    // Failure on the second page: targets collected from the first page
+    // are not deleted either, because deletion starts only after a
+    // complete scan.
+    let mut http = FakeTransport {
+        history: (1..=150)
+            .map(|offset| MessageSummary {
+                id: boundary - offset,
+                author_id: 4,
+                pinned: false,
+            })
+            .collect(),
+        fail_history_on_call: Some(2),
+        ..Default::default()
+    };
+    assert!(
+        cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+            .await
+            .is_err()
+    );
+    assert!(!http.calls.iter().any(|call| call.starts_with("delete:")));
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn cleanup_pinned_bot_message_blocks_the_watermark_until_unpinned() {
+    use super::manage::{MessageSummary, cleanup_old_bot_messages};
+    let pool = memory().await;
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    let mut http = FakeTransport {
+        history: vec![MessageSummary {
+            id: boundary - 1,
+            author_id: 4,
+            pinned: true,
+        }],
+        ..Default::default()
+    };
+    // Pinned: kept, and the watermark must not advance past it (#43).
+    let first = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(first.deleted, 0);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
+    );
+    // Unpinned later: the next cleanup still scans it and deletes it.
+    http.history[0].pinned = false;
+    let second = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(second.deleted, 1);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        Some(boundary)
+    );
+}
+
+#[tokio::test]
+async fn cleanup_retries_a_replaced_panel_whose_old_message_was_only_disabled() {
+    use super::manage::{MessageSummary, TransportError, cleanup_old_bot_messages};
+    let pool = memory().await;
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    let old_panel = Location {
+        message_id: boundary - 10,
+        ..source()
+    };
+    register(&pool, old_panel).await.unwrap();
+    let old_message = MessageSummary {
+        id: boundary - 10,
+        author_id: 4,
+        pinned: false,
+    };
+    let mut http = FakeTransport {
+        history: vec![old_message],
+        ..Default::default()
+    };
+    // The replacement's deletion of the old message fails; disabling
+    // succeeds (the default update result). The message still exists.
+    http.delete_results.push_back(Err(TransportError::Failed));
+    let first = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert!(first.panel_replaced);
+    assert_eq!(first.failed, 1);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
+    );
+    // The next cleanup rescans the range and retries the old message as
+    // an ordinary target. (The new panel's real message ID postdates the
+    // cutoff, so it is not part of the scanned history.)
+    http.history = vec![old_message];
+    let second = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(second.deleted, 1);
+    assert_eq!(second.failed, 0);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        Some(boundary)
+    );
+}
+
+#[tokio::test]
+async fn cleanup_retries_a_replaced_panel_when_disabling_the_old_message_also_fails() {
+    use super::manage::{MessageSummary, TransportError, cleanup_old_bot_messages};
+    let pool = memory().await;
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    let old_panel = Location {
+        message_id: boundary - 10,
+        ..source()
+    };
+    register(&pool, old_panel).await.unwrap();
+    let mut http = FakeTransport {
+        history: vec![MessageSummary {
+            id: boundary - 10,
+            author_id: 4,
+            pinned: false,
+        }],
+        ..Default::default()
+    };
+    http.delete_results.push_back(Err(TransportError::Failed));
+    // relocate's own activation update succeeds (first queued result is
+    // consumed by it); the fallback update of the old message fails.
+    http.updates.push_back(Ok(()));
+    http.updates.push_back(Err(TransportError::Failed));
+    let cleanup = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert!(cleanup.panel_replaced);
+    assert_eq!(cleanup.failed, 1);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn moving_the_panel_to_another_channel_clears_the_cleanup_watermark() {
+    let pool = memory().await;
+    super::store::set_cleanup_watermark(&pool, 1, 123_456)
+        .await
+        .unwrap();
+    let mut http = FakeTransport::default();
+    super::manage::install(&pool, 1, 9, 4, &mut http)
+        .await
+        .unwrap();
+    // The old channel's watermark must not bound the new channel's first
+    // scan (#43).
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
     );
 }
 

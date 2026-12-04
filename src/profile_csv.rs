@@ -245,6 +245,23 @@ pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
         if record.iter().all(|cell| cell.trim().is_empty()) {
             continue;
         }
+        // A row whose cell count differs from the header's would shift
+        // values into the wrong columns if missing cells were silently
+        // read as empty, so it is rejected as a whole. This is about the
+        // row's shape only: a present-but-empty cell (for example an empty
+        // department/course) stays valid, and the legacy header without a
+        // department/course column simply defines a shorter row.
+        if record.len() != header.len() {
+            parsed.errors.push(ProfileCsvError {
+                line: *line,
+                message: format!(
+                    "列数が見出し（{}列）と一致しない（{}列）",
+                    header.len(),
+                    record.len()
+                ),
+            });
+            continue;
+        }
         let cell = |column: usize| record.get(column).map(|value| value.trim()).unwrap_or("");
         let fail = |parsed: &mut ParsedProfileCsv, message: &str| {
             parsed.errors.push(ProfileCsvError {
@@ -265,6 +282,14 @@ pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
             fail(&mut parsed, "名前が空、または100文字を超えている");
             continue;
         }
+        // NUL bytes pass the parser but are rejected by the database,
+        // which would abort the whole batch transaction and roll back
+        // valid rows with it. Reject them here so the row is reported
+        // like any other invalid row instead (#39).
+        if real_name.contains('\0') {
+            fail(&mut parsed, "名前に使用できない文字（NUL）が含まれている");
+            continue;
+        }
         let Some(school_year) = parse_school_year(cell(year_column)) else {
             fail(&mut parsed, "学年は1から12の整数で指定してほしい");
             continue;
@@ -274,6 +299,13 @@ pub fn parse_profile_csv(bytes: &[u8]) -> Result<ParsedProfileCsv, String> {
             .filter(|value| !value.is_empty());
         if department_course.is_some_and(|value| value.chars().count() > 100) {
             fail(&mut parsed, "学科・コースが100文字を超えている");
+            continue;
+        }
+        if department_course.is_some_and(|value| value.contains('\0')) {
+            fail(
+                &mut parsed,
+                "学科・コースに使用できない文字（NUL）が含まれている",
+            );
             continue;
         }
         seen.push(user_id);
@@ -384,6 +416,49 @@ mod tests {
             Some("理工学部 機械科学コース")
         );
         assert_eq!(parsed.rows[1].department_course, None);
+    }
+
+    #[test]
+    fn nul_in_name_or_department_is_rejected_before_any_database_write() {
+        // The valid row must survive: NUL rows are input-validation
+        // exclusions, not a reason to roll back the whole batch (#39).
+        let csv = "名前,Discord ID,学年,学科・コース\n\
+                   山田\u{0}太郎,111,2,機械科学コース\n\
+                   佐藤花子,222,3,情報\u{0}コース\n\
+                   鈴木一郎,333,4,機械科学コース\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].real_name, "鈴木一郎");
+        let lines: Vec<usize> = parsed.errors.iter().map(|error| error.line).collect();
+        assert_eq!(lines, [2, 3]);
+        assert!(
+            parsed
+                .errors
+                .iter()
+                .all(|error| error.message.contains("NUL"))
+        );
+    }
+
+    #[test]
+    fn column_count_mismatch_is_reported_with_its_line_number() {
+        // Too few cells (the school year would be read from the wrong
+        // position) and too many cells are both rejected; well-formed
+        // rows around them survive.
+        let csv = "名前,Discord ID,学年\n\
+                   山田太郎,111\n\
+                   佐藤花子,222,3,余分な列\n\
+                   鈴木一郎,333,4\n";
+        let parsed = parse_profile_csv(csv.as_bytes()).unwrap();
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].real_name, "鈴木一郎");
+        let lines: Vec<usize> = parsed.errors.iter().map(|error| error.line).collect();
+        assert_eq!(lines, [2, 3]);
+        assert!(
+            parsed
+                .errors
+                .iter()
+                .all(|error| error.message.contains("列数"))
+        );
     }
 
     #[test]
