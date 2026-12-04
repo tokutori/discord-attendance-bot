@@ -3,9 +3,7 @@
 use std::{env, str::FromStr, time::Duration};
 
 use anyhow::Context as _;
-use discord_attendance_bot::{
-    Data, channel_status, commands, config, database, framework_error, time,
-};
+use discord_attendance_bot::{Data, auto_end, commands, config, database, framework_error, time};
 use poise::serenity_prelude as serenity;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use tracing::info;
@@ -18,7 +16,6 @@ async fn main() -> anyhow::Result<()> {
     let app_config = config::AppConfig::from_env(mode)?;
     let guild_id = app_config.guild_id;
     let guild_database_id = i64::try_from(guild_id).context("guild ID exceeds SQLite range")?;
-    let status = app_config.status;
     let auto_end_enabled = app_config.auto_end_time.is_some();
     time::install_time_policy(time::TimePolicy {
         timezone: app_config.timezone,
@@ -42,11 +39,20 @@ async fn main() -> anyhow::Result<()> {
         .synchronous(synchronous)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
+    // A live process is not enough: the pool may reap every physical connection.
+    // Keep a separate autocommit connection open until the client stops so that
+    // readonly view mounts can restart even after a long period without commands.
+    let wal_anchor = discord_attendance_bot::wal_anchor::WalAnchor::open(&options)
+        .await
+        .context("failed to retain the recording WAL connection")?;
     let database = SqlitePoolOptions::new()
         .max_connections(5)
         .connect_with(options)
         .await
         .context("failed to open SQLite database")?;
+    if mode != config::RunMode::Test {
+        database::require_persistent_database(&database).await?;
+    }
     let sqlite_version = database::validate_runtime_sqlite(&database).await?;
     info!(%sqlite_version, "validated SQLite runtime version");
     sqlx::migrate!("./migrations").run(&database).await?;
@@ -59,6 +65,11 @@ async fn main() -> anyhow::Result<()> {
                 commands::exit(),
                 commands::attendanceexport(),
             ],
+            command_check: Some(|ctx| Box::pin(async move {
+                config::require_guild(ctx.data().guild_id, ctx.guild_id().map(|id| id.get()))?;
+                Ok(true)
+            })),
+            skip_checks_for_owners: false,
             on_error: |error| {
                 Box::pin(async move {
                     if let Err(error) = framework_error::handle(error).await {
@@ -66,6 +77,11 @@ async fn main() -> anyhow::Result<()> {
                     }
                 })
             },
+            event_handler: |ctx, event, _, data| Box::pin(async move {
+                discord_attendance_bot::panel::handle(ctx, event, data).await;
+                discord_attendance_bot::panel::handle_message(ctx, event, data).await;
+                Ok(())
+            }),
             ..Default::default()
         })
         .setup(move |ctx, ready, framework| {
@@ -86,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
                 info!(mode = mode.as_str(), guild_id, "registered guild commands");
                 if auto_end_enabled {
-                    match channel_status::apply_missed_auto_ends(&database, guild_database_id).await {
+                    match auto_end::apply_missed_auto_ends(&database, guild_database_id).await {
                         Ok(count) if count > 0 => {
                             info!(guild_id, count, "applied missed automatic attendance ends");
                         }
@@ -96,47 +112,38 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                if status.mode.is_enabled() {
-                    if let Err(error) = channel_status::refresh_status(
-                        ctx,
-                        &database,
-                        guild_database_id,
-                        status,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            %error,
-                            guild_id,
-                            status_channel_id = status.channel_id,
-                            "failed to refresh activity and status topic after startup recovery"
-                        );
-                    }
-                    channel_status::spawn_periodic_refresh(
-                        ctx,
-                        database.clone(),
-                        guild_database_id,
-                        status,
-                    );
-                }
                 if auto_end_enabled {
-                    channel_status::spawn_auto_end_scheduler(
-                        ctx,
+                    auto_end::spawn_auto_end_scheduler(
                         database.clone(),
                         guild_database_id,
-                        status.mode,
                     );
                 }
-                Ok(Data { database, status })
+                let panel_management =
+                    std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                discord_attendance_bot::panel::housekeeping::spawn_housekeeping(
+                    ctx.clone(),
+                    database.clone(),
+                    guild_id,
+                    ready.user.id.get(),
+                    panel_management.clone(),
+                );
+                Ok(Data {
+                    database, guild_id, application_id: ready.user.id.get(),
+                    panel_management,
+                })
             })
         })
         .build();
 
-    let intents = serenity::GatewayIntents::empty();
+    // GUILD_MESSAGES delivers MessageCreate for the panel channel so the
+    // panel can be kept at the bottom. It is not a privileged intent and
+    // message content is never read.
+    let intents = serenity::GatewayIntents::GUILD_MESSAGES;
     let mut client = serenity::ClientBuilder::new(app_config.token, intents)
         .framework(framework)
         .await
         .context("failed to create Discord client")?;
     client.start().await.context("Discord client stopped")?;
+    wal_anchor.close().await?;
     Ok(())
 }

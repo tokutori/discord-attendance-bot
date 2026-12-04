@@ -1,24 +1,27 @@
 #![deny(unsafe_code)]
 
 pub mod attendance;
-pub mod attendance_export;
-pub mod channel_status;
 pub mod commands;
-pub mod config;
-pub mod database;
 pub mod framework_error;
 pub mod maintenance;
-pub mod member_order;
+pub mod panel;
 pub mod presentation;
+pub mod profile_csv;
 pub mod repository;
-pub mod text;
-pub mod time;
 
 use sqlx::SqlitePool;
 
+pub use attendance_shared::{config, database, text, time};
+pub mod auto_end;
+pub mod wal_anchor;
+
 pub struct Data {
     pub database: SqlitePool,
-    pub status: config::StatusConfig,
+    pub guild_id: u64,
+    pub application_id: u64,
+    /// Serializes panel installation, relocation and cleanup. Shared with
+    /// the housekeeping task, which runs outside the framework.
+    pub panel_management: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 pub type Error = anyhow::Error;

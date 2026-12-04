@@ -1,0 +1,26 @@
+[package]
+name = "attendance-view"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+[dependencies]
+attendance-shared.workspace = true
+attendance-query.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+dotenvy.workspace = true
+poise.workspace = true
+serenity.workspace = true
+printpdf.workspace = true
+rust_xlsxwriter.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }

@@ -131,7 +131,7 @@
         <li>活動記録は SQLite に保存する。</li>
         <li>Google Spreadsheet 等への同期は行わない。</li>
         <li>各メンバーは自分の記録だけを閲覧・修正・削除できる。</li>
-        <li>1つの実行プロセスは1つのDiscord GuildとローカルSQLite DBを担当する。</li>
+        <li>記録用と表示用を別プロセス・別 Discord Application とする。同一 Guild のローカル SQLite DB を、記録側は read/write、表示側は readonly で扱う。詳細は <a href="docs/process-separation.md">分離設計・移行手順</a> を参照。</li>
       </ul>
 
       <pre><code>Discord
@@ -146,13 +146,13 @@
           <tr><th>モード</th><th>Guild ID</th><th>データベース</th><th>起動例</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>standalone</code></td><td><code>DISCORD_GUILD_ID</code></td><td><code>DATABASE_URL</code></td><td><code>cargo run --release</code></td></tr>
-          <tr><td><code>test</code></td><td><code>DISCORD_TEST_GUILD_ID</code></td><td><code>DATABASE_URL_TEST</code></td><td><code>cargo run -- test</code></td></tr>
-          <tr><td><code>release</code></td><td><code>DISCORD_RELEASE_GUILD_ID</code></td><td><code>DATABASE_URL_RELEASE</code></td><td><code>cargo run --release -- release</code></td></tr>
+          <tr><td><code>standalone</code></td><td><code>DISCORD_GUILD_ID</code></td><td><code>DATABASE_URL</code></td><td><code>cargo run -p discord-attendance-bot --bin discord-attendance-bot --release</code></td></tr>
+          <tr><td><code>test</code></td><td><code>DISCORD_TEST_GUILD_ID</code></td><td><code>DATABASE_URL_TEST</code></td><td><code>cargo run -p discord-attendance-bot --bin discord-attendance-bot -- test</code></td></tr>
+          <tr><td><code>release</code></td><td><code>DISCORD_RELEASE_GUILD_ID</code></td><td><code>DATABASE_URL_RELEASE</code></td><td><code>cargo run -p discord-attendance-bot --bin discord-attendance-bot --release -- release</code></td></tr>
         </tbody>
       </table>
       <p>各モードとも指定したGuildにのみcommandを登録し、global commandは使用しない。永続運用ではインメモリDBを拒否し、同じGuild・DB・tokenに対する複数プロセス起動をサポートしない。</p>
-      <p><code>ATTENDANCE_STATUS_MODE</code>は<code>disabled</code>、<code>count</code>、<code>names</code>から選択する。<code>count</code>は人数だけ、<code>names</code>は人数とDiscord表示名をTopicとActivityへ表示し、<code>disabled</code>では更新しない。Channel IDがある場合の既定値は個人情報を表示しない<code>count</code>、Channel IDがない場合は<code>disabled</code>とする。有効時だけ専用Channel IDを必須とする。更新間隔は<code>ATTENDANCE_STATUS_REFRESH_SECONDS</code>で設定する。Activityの種別は<code>Watching</code>とし、128文字、Topicは1024文字まで保持する。</p>
+      <p>Activity/Topic は表示用 Bot だけが定期更新し、記録 command は更新を待たない。表示停止中は最後の Topic が残り得る。<code>ATTENDANCE_STATUS_MODE</code>は<code>disabled</code>、<code>count</code>、<code>names</code>から選択する。<code>count</code>は人数だけ、<code>names</code>は人数とDiscord表示名をTopicとActivityへ表示し、<code>disabled</code>では更新しない。Channel IDがある場合の既定値は個人情報を表示しない<code>count</code>、Channel IDがない場合は<code>disabled</code>とする。有効時だけ専用Channel IDを必須とする。更新間隔は<code>ATTENDANCE_STATUS_REFRESH_SECONDS</code>で設定する。Activityの種別は<code>Watching</code>とし、128文字、Topicは1024文字まで保持する。</p>
     </section>
 
     <section>
@@ -192,17 +192,17 @@
             <td>直前の成功した変更操作を1件取り消す。</td>
           </tr>
           <tr>
-            <td><code>/attendance status</code></td>
+            <td><code>/attendanceview status</code></td>
             <td>なし</td>
             <td>現在活動中か確認する。</td>
           </tr>
           <tr>
-            <td><code>/attendance history</code></td>
+            <td><code>/attendanceview history</code></td>
             <td><code>limit</code></td>
             <td>最近の活動記録を表示する。</td>
           </tr>
           <tr>
-            <td><code>/attendance month</code></td>
+            <td><code>/attendanceview month</code></td>
             <td><code>target</code></td>
             <td>指定月の本人の活動時間を Embed で表示する。</td>
           </tr>
@@ -232,19 +232,19 @@
             <td>月次ファイル出力の操作方法と出力形式を表示する。</td>
           </tr>
           <tr>
-            <td><code>/attendanceexport export</code></td>
-            <td><code>month</code>、<code>mode</code>、<code>confirm_public</code></td>
-            <td>指定月のDiscord表示名あり版・本名のみ版の CSV と PDF（計4ファイル）を preview または publish で出力する。publishは<code>confirm_public:true</code>を必須とする。</td>
+            <td><code>/attendanceview export</code></td>
+            <td><code>month</code>、<code>mode</code>、<code>format</code>、<code>confirm_public</code>、<code>project_name</code>、<code>reporter</code>、<code>ta_name</code></td>
+            <td>指定月のDiscord表示名あり版・氏名のみ版の帳票を preview または publish で1ファイルずつ出力する。既定の<code>all</code>はCSV2個・PDF4個（◯版・時間版）・Excel4個（◯版・時間版）の計10個を出力し、<code>format</code>でCSVのみ・PDFのみ・Excelのみも選べる。帳票ヘッダの<code>project_name</code>・<code>reporter</code>・<code>ta_name</code>は引数が優先し、未指定時は環境変数を用いる。publishは<code>confirm_public:true</code>を必須とする。</td>
           </tr>
           <tr>
             <td><code>/attendanceexport userconfig</code></td>
-            <td><code>generation</code>、<code>real_name</code>、<code>role</code>、<code>name_reading</code></td>
-            <td>出力に使用する本人の代、本名、役割、名前の読みを設定または表示する。</td>
+            <td><code>generation</code>、<code>school_year</code>、<code>department_course</code>、<code>real_name</code>、<code>role</code>、<code>name_reading</code></td>
+            <td>出力に使用する本人の代、学年、学科・コース、氏名、役割、名前の読みを設定または表示する。</td>
           </tr>
           <tr>
             <td><code>/attendanceexport clearuserconfig</code></td>
             <td>なし</td>
-            <td>本人の代、本名、役割、名前の読みをすべて解除する。</td>
+            <td>本人の代、氏名、役割、名前の読みをすべて解除する。</td>
           </tr>
         </tbody>
       </table>
@@ -307,6 +307,8 @@
     <section>
       <h2>5. 各コマンドの仕様</h2>
 
+      <h3>常設の活動記録パネル</h3>
+      <p><code>/attendance panel</code> はサーバー管理権限を要求し、実行チャンネルに記録用 Bot 所有の共用 join・exit ボタンを設置する。本人の現在時刻・備考なしの記録を既存コマンドと共通処理で確定し、本人だけに結果を返す。記録と操作結果を同じ transaction で保存して再適用を防ぐ。再起動後も登録済みパネルを使用する。詳細な復旧・保持期間・受入条件は <a href="docs/recording-panel.md">常設パネル仕様</a> を参照する。</p>
       <h3>5.1 <code>/attendance help</code></h3>
       <p>利用可能なコマンドと引数を Embed で表示する。応答は本人にだけ表示される。</p>
 
@@ -317,10 +319,10 @@
 /exit [at] [note]（end の短縮名）
 /attendance continue
 /attendance revert
-/attendance status
-/attendance list
-/attendance history [limit]
-/attendance month [target]
+/attendanceview status
+/attendanceview list
+/attendanceview history [limit]
+/attendanceview month [target]
 /attendance edit record [start] [end] [note]
 /attendance delete record
 /attendance confirm id</code></pre>
@@ -385,7 +387,7 @@
 記録ID: #128</code></pre>
       <h4>自動終了後の入力</h4>
       <p>Botは<code>ATTENDANCE_TIMEZONE</code>の翌日0:00に、開始・再開後に次に到来する<code>ATTENDANCE_AUTO_END_TIME</code>を終了時刻として自動終了する。既定値は<code>Asia/Tokyo</code>と21:00で、<code>disabled</code>により自動終了を無効化できる。Bot停止中の未処理分は次回起動時に補完する。</p>
-      <p>自動終了後にユーザーが <code>end</code>、または確認済みの <code>edit</code>・<code>delete</code> を実行した場合は、対応する自動終了イベントを訂正済みにしてユーザー入力を正とする。同じ記録を <code>continue</code> した後に再び終了を忘れた場合は、別の自動終了イベントとして処理する。次のユーザー操作時には、自動終了した記録と修正方法を通知し、応答送信の成功後にだけ通知済みにする。</p>
+      <p>自動終了後にユーザーが <code>end</code>、または確認済みの <code>edit</code>・<code>delete</code> を実行した場合は、対応する自動終了イベントを訂正済みにしてユーザー入力を正とする。同じ記録を <code>continue</code> した後に再び終了を忘れた場合は、別の自動終了イベントとして処理する。次のユーザー操作時には、自動終了した記録と修正方法を通知し、記録側の応答送信の成功後にだけ通知済みにする。表示側は readonly のため既読更新しない。</p>
 
       <h3>5.4 <code>/attendance continue</code></h3>
       <p>直前の <code>/attendance end</code> を取り消す。新しい記録は作らず、直近の終了済み記録の <code>ended_at</code> を <code>NULL</code> に戻す。</p>
@@ -418,7 +420,7 @@
       <p><code>start</code>、<code>end</code>、<code>continue</code>、<code>edit</code>、<code>delete</code> の直前の成功した変更操作を1件取り消す。<code>start</code> は作成記録を soft delete、<code>end</code> は終了前、<code>continue</code> は continue 前、<code>edit</code> は編集前、<code>delete</code> は削除前の状態へ復元する。最初の呼び出しでは変更前後と5文字の確認IDを表示するだけで、<code>/attendance confirm</code> までDBを変更しない。</p>
       <p><code>revert</code> 自体は操作履歴に追加しないため、1回確定した後に再び <code>revert</code> と <code>confirm</code> を行うと、さらに前の成功した変更を順に取り消す。たとえば <code>start → end → revert → confirm → revert → confirm</code> では、1回目に <code>end</code> を取り消して活動中へ戻し、2回目に <code>start</code> を取り消して作成記録を soft delete する。対象がない場合は安全なno-opとし、現在状態がプレビュー時と異なる場合や復元によって活動区間が重複する場合は確定せず、確認IDを使用済みにする。</p>
 
-      <h3>5.6 <code>/attendance status</code></h3>
+      <h3>5.6 <code>/attendanceview status</code></h3>
       <p>現在活動中か確認する。</p>
 
       <h4>活動中</h4>
@@ -432,10 +434,10 @@
       <h4>非活動中</h4>
       <pre><code>現在、活動中の記録はない。</code></pre>
 
-      <h3>5.6.1 <code>/attendance list</code></h3>
-      <p>guild内で現在活動中の全メンバーを ephemeral Embed の名簿として表示する。役割、代（整数の昇順）、<code>name_reading</code>（五十音順）の階層で並べ、本名と活動開始時に保存したDiscord表示名を併記する。Embed descriptionでは <code># 役割</code>、<code>## 代</code>、<code>- 本名（Discord表示名）</code> のMarkdownを使用する。ユーザー入力は改行を空白へ変換してMarkdown記号をescapeする。Discordの文字数上限を超える名簿は階層見出しを繰り返して複数のephemeral Embedへ分割し、メンバーを欠落させない。役割・代の未設定グループと、userconfigがすべて未設定のメンバーは設定済みメンバーより後に表示する。読みが未設定の場合も名簿から除外せず、本名またはDiscord表示名を安定したフォールバック順に使用する。</p>
+      <h3>5.6.1 <code>/attendanceview list</code></h3>
+      <p>guild内で現在活動中の全メンバーを ephemeral Embed の名簿として表示する。役割、代（整数の昇順）、<code>name_reading</code>（五十音順）の階層で並べ、氏名と活動開始時に保存したDiscord表示名を併記する。Embed descriptionでは <code># 役割</code>、<code>## 代</code>、<code>- 氏名（Discord表示名）</code> のMarkdownを使用する。ユーザー入力は改行を空白へ変換してMarkdown記号をescapeする。Discordの文字数上限を超える名簿は階層見出しを繰り返して複数のephemeral Embedへ分割し、メンバーを欠落させない。役割・代の未設定グループと、userconfigがすべて未設定のメンバーは設定済みメンバーより後に表示する。読みが未設定の場合も名簿から除外せず、氏名またはDiscord表示名を安定したフォールバック順に使用する。</p>
 
-      <h3>5.7 <code>/attendance history</code></h3>
+      <h3>5.7 <code>/attendanceview history</code></h3>
       <p>本人の最近の活動記録を Embed で一覧表示する。</p>
 
       <h4>引数</h4>
@@ -469,7 +471,7 @@ Pixhawkログ解析
 
       <p>備考が空の場合は備考行を省略する。活動中の記録は先頭に表示する。日を跨ぐ場合は開始日と終了日の両方を表示する。</p>
 
-      <h3>5.8 <code>/attendance month</code></h3>
+      <h3>5.8 <code>/attendanceview month</code></h3>
       <p>本人の指定月の活動時間を Embed で表示する。ランキングは提供しない。</p>
 
       <h4>引数</h4>
@@ -558,10 +560,10 @@ Bem130
 
       <h3>5.12 <code>/attendanceexport help</code> / <code>export</code> / <code>userconfig</code> / <code>clearuserconfig</code></h3>
       <p><code>/attendanceexport help</code> は月次ファイル出力の使い方を Embed で表示する。</p>
-      <p><code>/attendanceexport export</code> は <code>month</code> を必須とし、<code>YYYY-MM</code> 形式の指定月についてDiscord表示名あり版と本名のみ版の CSV と PDF、合計4ファイルを同時に生成する。<code>mode</code> は <code>preview</code> または <code>publish</code> で、既定値は <code>preview</code> とする。全メンバーの本名を含み得るため、実行者には「サーバー管理」権限を要求する。Botにはメッセージ送信・Embed・ファイル添付権限を要求する。<code>preview</code> は実行者だけに表示する。<code>publish</code> は<code>confirm_public:true</code>を必須とし、生成成功時のみ別の公開メッセージとして送信し、実行Guild・user・対象月を監査ログへ記録する。処理開始、エラー、公開成功の確認はどちらのmodeでもephemeralとする。</p>
-      <p><code>/attendanceexport userconfig</code> は本人の <code>generation</code>（代・整数）、<code>real_name</code>（本名）、<code>role</code>（代表、新入生、班名などの自由記述）、<code>name_reading</code>（活動中名簿の五十音順に使う読み）を設定する。読みはひらがな・カタカナを受け付け、ひらがなへ正規化して保存する。引数なしでは現在値を ephemeral Embed で表示し、一部の引数だけを指定した場合は指定していない設定を保持する。<code>clearuserconfig</code>は全プロフィール項目を解除する。</p>
+      <p><code>/attendanceview export</code> は <code>month</code> を必須とし、<code>YYYY-MM</code> 形式の指定月についてDiscord表示名あり版と氏名のみ版の帳票を生成・送信する。既定の<code>format:all</code>はCSV2個、PDF4個（様式版と時間版を各2個）、Excel4個（同）の計10ファイルを順次生成・送信する。<code>format:csv</code>ではCSV2個のみを生成し、PDF・Excel生成処理を呼ばない。<code>format:pdf</code>はPDF4個、<code>format:excel</code>はExcel4個のみとする。PDF・Excelの先頭には帳票ヘッダ（令和◯年度活動状況、プロジェクト名、記入者、TA氏名・確認印）を表示する。年度は対象月から4月始まりで自動算出する。各値は引数<code>project_name</code>・<code>reporter</code>・<code>ta_name</code>が優先し、未指定時は環境変数<code>ATTENDANCE_PROJECT_NAME</code>・<code>ATTENDANCE_REPORTER_NAME</code>・<code>ATTENDANCE_TA_NAME</code>を用いる。<code>mode</code> は <code>preview</code> または <code>publish</code> で、既定値は <code>preview</code> とする。全メンバーの氏名を含み得るため、実行者には「サーバー管理」権限を要求する。Botにはメッセージ送信・Embed・ファイル添付権限を要求する。<code>preview</code> は実行者だけに表示する。<code>publish</code> は<code>confirm_public:true</code>を必須とし、ファイルごとに別の公開メッセージとして送信し、実行Guild・user・対象月を監査ログへ記録する。処理開始、エラー、公開成功の確認はどちらのmodeでもephemeralとする。</p>
+      <p><code>/attendanceexport userconfig</code> は本人の <code>generation</code>（代・整数）、<code>school_year</code>（学年・1から12の整数、帳票では「X年」と表示）、<code>department_course</code>（学科・コース、文字列）、<code>real_name</code>（氏名）、<code>role</code>（代表、新入生、班名などの自由記述）、<code>name_reading</code>（活動中名簿の五十音順に使う読み）を設定する。管理者は <code>/attendanceexport importprofiles</code> で名前・Discord ID・学年の列を持つUTF-8のCSVを添付し、氏名と学年を一括登録できる。不正な行は登録せず、行番号付きで報告する。読みはひらがな・カタカナを受け付け、ひらがなへ正規化して保存する。引数なしでは現在値を ephemeral Embed で表示し、一部の引数だけを指定した場合は指定していない設定を保持する。<code>clearuserconfig</code>は全プロフィール項目を解除する。</p>
       <h4>表の構造</h4>
-      <p>表の縦方向は対象月に記録があるユーザー、横方向は対象月の日数にユーザー情報列と合計列を加えたものとする。4ファイルは <code>/attendance list</code> と共通の比較処理により、役割、代（昇順）、名前の読み（五十音順）で並べる。Discord表示名ありCSVでは代・本名・役割・Discord表示名を個別の列とし、PDFではユーザー情報欄にまとめる。本名のみ版はDiscord表示名を含めず、本名未設定時は「未設定」と表示する。CSVのユーザー入力列は表計算ソフトの数式として評価される危険な先頭文字を無害化し、その後でCSV構文をescapeする。活動時間があるセルは <code>時間:分</code> 形式で表示する。PDFの活動時間0セルは空欄、CSVの活動時間0セルは <code>0:00</code> とする。PDFの文字はセル内で上下中央揃えとし、長い代・本名・役割・Discord表示名は省略せず折り返しと文字サイズ調整を行う。活動中の記録は出力時点までを暫定値として含める。</p>
+      <p>表の縦方向は対象月に記録があるユーザー、横方向は対象月の全日数にユーザー情報列と合計列を加えたものとする。10ファイルは <code>/attendanceview list</code> と共通の比較処理により、役割、代（昇順）、名前の読み（五十音順）で並べる。CSVはデータ形式とし、代・学年（数値）・学科・コース・氏名・役割を個別の列とし、Discord表示名あり版ではDiscord表示名の列を追加する。日付見出しは「◯日」、日別セルと合計列は <code>時間:分</code> 形式（活動時間0は <code>0:00</code>）とする。PDF・Excelは提出用様式とし、列は学年・学科・コース・氏名のみ、日付見出しは「月/日」とする。学年は「X年」と表示する。様式版は活動した日に <code>◯</code> を表示し、合計列は活動日数を表示する。時間版（ファイル名に <code>-time</code>）は日別に活動時間を表示し、合計列は合計時間とする。Excelの時間は合計計算できる数値の時刻値とし、A4横・横幅1ページに収まる印刷設定と見出し行の繰り返しを指定する。PDFの体裁はExcelシートとそろえ、見出し行に網掛けを付ける。氏名欄の値は版により異なる。Discord表示名あり版では氏名未設定時にDiscord表示名を用い、氏名のみ版ではDiscord表示名を含めず氏名未設定時は「未設定」と表示する。CSVのユーザー入力列は表計算ソフトの数式として評価される危険な先頭文字を無害化し、その後でCSV構文をescapeする。PDFの文字はセル内で上下中央揃えとし、長い学科・コースと氏名は省略せず折り返しと文字サイズ調整を行う。活動中の記録は出力時点までを暫定値として含める。</p>
       <h4>注記</h4>
       <p>指定月がまだ終了していない場合は、暫定集計であることを応答と PDF に記載する。指定月の翌月1日に出力した場合は、ユーザーが修正する可能性があるため確定版ではないことを応答と PDF に記載する。</p>
     </section>
@@ -579,7 +581,7 @@ Bem130
 
     <section>
       <h2>7. SQLite schema</h2>
-      <p>v1.0では本番運用前の設計見直しとしてmigration履歴をリセットし、<code>migrations/0001_initial_schema.sql</code> から新規DBを作成する。v0.0のテストDBとはmigration互換性を持たせないため、Bot停止後に旧テストDBと対応する <code>-wal</code>・<code>-shm</code> を削除して再作成する。本番運用開始後のmigrationにはこの方法を使用しない。</p>
+      <p>既存環境のない試作段階では migration を <code>migrations/0001_initial_schema.sql</code> に統合し、新規DBを検証する。旧テストDBの後方互換は保証しない。必要なデータの確認と新規DBの準備は運用者が行い、アプリケーションは旧DBを自動削除・変換しない。データを維持する運用の開始後は初期 migration を固定し、変更を連番で追加する。</p>
       <pre><code>CREATE TABLE attendance_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
@@ -624,7 +626,7 @@ WHERE deleted_at IS NULL;</code></pre>
       <p><code>attendance_changes</code> は、各成功した変更操作についてguild・user・対象記録・操作種別・操作前後の開始時刻・終了時刻・連続活動開始点・備考・削除時刻を保存し、<code>reverted_at</code> で取り消し済みかを管理する。取り消し処理は最新の未取り消し変更を対象とし、現在状態が保存済みの変更後状態と一致しない場合は安全のため実行しない。session・guild・userを組にした外部キーで所有者の不一致を拒否する。</p>
       <p><code>pending_attendance_actions</code> は <code>edit</code>、<code>delete</code>、<code>revert</code> の確認要求とプレビュー時の <code>open_since</code> を保存する。確認IDは5文字で発行から5分間有効、要求者のguild・userに限定し、確定後、期限切れ、状態不一致、重複区間発生時は再利用できない。<code>change_id</code> によってrevert対象の変更へ関連付ける。</p>
       <p><code>attendance_auto_end_events</code> は独立したイベントID、自動終了時刻、適用時刻、適用時点の最新変更ID、通知済み時刻、ユーザー入力による訂正時刻を保存する。同じsessionでも <code>continue</code> 後の再自動終了を別イベントとして保持し、未訂正のイベントはsessionごとに最大1件とする。自動終了の適用後に別の変更履歴が追加されたイベントは、後日の <code>end</code> による自動訂正の対象にしない。</p>
-      <p><code>attendance_user_profiles</code> はguild・userごとに代、本名、役割、名簿用の名前の読みを保存する。Discord user IDを本人識別の主キーとし、表示名や本名は識別子として使用しない。本名とDiscord表示名には文字種・構造・一意性を仮定せず、入力された文字列を表示用に保持する。</p>
+      <p><code>attendance_user_profiles</code> はguild・userごとに代、氏名、役割、名簿用の名前の読みを保存する。Discord user IDを本人識別の主キーとし、表示名や氏名は識別子として使用しない。氏名とDiscord表示名には文字種・構造・一意性を仮定せず、入力された文字列を表示用に保持する。</p>
     </section>
 
     <section>
@@ -637,7 +639,7 @@ WHERE deleted_at IS NULL;</code></pre>
         <li>自動終了後のユーザー <code>end</code> は自動終了を取り消し、ユーザー入力を正として保存する。</li>
         <li>編集・削除時は、SQL 条件に <code>guild_id</code> と <code>user_id</code> を含める。</li>
         <li>削除済み記録は通常の検索・集計から除外する。</li>
-        <li><code>/attendance erase confirmation:DELETE</code>は本人所有の全データを外部キーcascadeを含めて物理削除する。バックアップと公開済み帳票は別途保持方針に従う。</li>
+        <li><code>/attendance erase confirmation:DELETE</code>は本人所有の記録・履歴・設定を外部キーcascadeを含めて物理削除し、パネル操作結果からも本人情報を消去する。再適用防止の interaction ID と受信時刻だけは所有者との紐付けを消して保持し、30日超過後の次回有効操作時に削除する。バックアップと公開済み帳票は別途保持方針に従う。</li>
         <li>表示名は参考情報として保存する。本人識別には Discord user ID を使用する。</li>
         <li>成功した <code>start</code>、<code>end</code>、<code>continue</code>、<code>edit</code>、<code>delete</code> は <code>revert</code> 用の操作履歴を作成する。no-op や失敗した操作は履歴に追加しない。</li>
         <li>同一ユーザーの削除されていない活動区間は重複させない。競合し得る確認・変更処理は即時write transactionで直列化し、WALのbusy/lockedにはbusy timeoutと限定的な再試行を使用する。</li>
@@ -646,7 +648,7 @@ WHERE deleted_at IS NULL;</code></pre>
 
     <section>
       <h2>9. 月間集計</h2>
-      <p>対象月に重なる終了済み記録を取得し、月範囲との重複時間だけを加算する。活動中の記録は <code>/attendance month</code> の確定済み集計には含めない。</p>
+      <p>対象月に重なる終了済み記録を取得し、月範囲との重複時間だけを加算する。活動中の記録は <code>/attendanceview month</code> の確定済み集計には含めない。</p>
 
       <pre><code>SELECT
     id,
@@ -670,8 +672,8 @@ effective_end   = min(ended_at, month_end)
 duration        = max(effective_end - effective_start, 0)</code></pre>
       <p>1回あたり平均は <code>total / session_count</code>、1日あたり平均は <code>total / elapsed_calendar_days</code>、1週間あたり平均は <code>total * 7 / elapsed_calendar_days</code> とする。秒未満は整数除算で切り捨てる。<code>elapsed_calendar_days</code> は当月では今日を含む経過暦日、過去月では全日数、未来月では0とする。</p>
       <h3>9.1 月次ファイル出力</h3>
-      <p><code>/attendanceexport export</code> は同じ月内重複計算をユーザー別・日別に展開し、<code>attendance_user_profiles</code> の代・本名・役割・名前の読みを反映したDiscord表示名あり版・本名のみ版のCSVとPDF（計4ファイル）にする。全ファイルは活動中名簿と共通の比較処理で並べる。ファイル出力では活動中の記録も出力時点までの暫定値として含める。出力表はユーザー行、日付列、合計列で構成する。生成後はinteraction固有の添付サイズ上限を各ファイルについて検査し、超過時は送信しない。</p>
-      <p>PDF 生成には <a href="https://docs.rs/printpdf/latest/printpdf/">printpdf</a> を採用する。表の配置・改ページ・文字レイアウトは Bot 側で明示的に制御し、保存時に <code>PdfSaveOptions.subset_fonts = true</code> を指定する。これにより、PDF に現れる文字のグリフだけをフォントから埋め込み、CJK フォント全体の埋め込みによる添付サイズ増大を避ける。日本語フォントは環境依存のため、<code>ATTENDANCE_PDF_FONT_PATH</code> でTTF・OTF・TTCを指定できる。</p>
+      <p><code>/attendanceview export</code> は同じ月内重複計算をユーザー別・日別に展開し、<code>attendance_user_profiles</code> の代・学年・学科・コース・氏名・役割・名前の読みを反映したDiscord表示名あり版・氏名のみ版の帳票（既定でCSV2個・PDF4個・Excel4個の計10ファイル）にする。全ファイルは活動中名簿と共通の比較処理で並べる。ファイル出力では活動中の記録も出力時点までの暫定値として含める。出力表はユーザー行、日付列、合計列で構成する。ファイルはCSV、PDF、Excelの順に1個ずつ生成・送信する。各ファイルについてinteraction固有の添付上限と24 MiBの容量上限を検査する。1メッセージ1添付とし、通常メッセージのリクエスト全体の25 MiB上限に対して、multipart情報と短い固定形式の本文用に1 MiBの余裕を確保する。この保守的な上限はpreviewにも適用する。上限超過・生成失敗・送信失敗はそのファイルのみの結果として扱い、残りのファイルの処理を続ける。結果一覧は本人だけに表示する。送信失敗時は到達の有無を断定できないため、再実行前に送信先を確認する。</p>
+      <p>PDF 生成には <a href="https://docs.rs/printpdf/latest/printpdf/">printpdf</a> を採用する。表の配置・改ページ・文字レイアウトは Bot 側で明示的に制御し、保存時に <code>PdfSaveOptions.subset_fonts = true</code> を指定する。サブセット化を指定しているが、現行のruntime probeでは1人・1件でも各PDFが約18.6 MiBとなる。サイズ削減の保証はなく、フォント軽量化は別途検討する。日本語フォントは環境依存のため、<code>ATTENDANCE_PDF_FONT_PATH</code> でTTF・OTF・TTCを指定できる。</p>
       <p><a href="https://docs.rs/genpdf/latest/genpdf/">genpdf</a> は <a href="https://docs.rs/genpdf/latest/genpdf/elements/">TableLayout</a> など高レベル API が便利だが、今回の使用文字だけのサブセット埋め込みを明示的に保証しにくいため採用しない。<a href="https://docs.rs/lopdf/latest/lopdf/">lopdf</a> / <a href="https://docs.rs/lopdf-table/latest/lopdf_table/">lopdf-table</a> は PDF 構造や表の細かな後処理が必要になった場合の候補とする。</p>
     </section>
 
@@ -681,9 +683,9 @@ duration        = max(effective_end - effective_start, 0)</code></pre>
         <li>通常の操作結果は原則として ephemeral response とする。</li>
         <li>Slash Command の利用者向け応答は、成功結果・想定内の入力エラー・権限エラーを含め、原則として本人だけが見られる ephemeral Embed を使用する。</li>
         <li><code>history</code>、<code>month</code>、<code>help</code> は専用レイアウトの Embed を使用する。</li>
-        <li><code>/attendanceexport userconfig</code> は現在値または更新後の代・本名・役割・名前の読みを ephemeral Embed で表示する。</li>
-        <li><code>/attendanceexport export</code> は <code>preview</code> では4ファイルを ephemeral に添付する。<code>publish</code> でも処理中・エラー・成功確認はephemeralとし、生成成功後だけ別の公開メッセージへ4ファイルを添付する。</li>
-        <li>自動終了通知はユーザー応答への付加に成功した後で通知済みにする。公開export本文やPDFには実行者個人の通知を含めない。</li>
+        <li><code>/attendanceexport userconfig</code> は現在値または更新後の代・氏名・役割・名前の読みを ephemeral Embed で表示する。</li>
+        <li><code>/attendanceview export</code> は <code>preview</code> では全添付を1ファイルずつ ephemeral に送信する。<code>publish</code> でも処理中・エラー・結果一覧はephemeralとし、各添付は別々の公開メッセージへ送信する。PDFの失敗によって送信済みCSVを取り消さない。部分的な送信後に再実行すると重複し得る。</li>
+        <li>自動終了通知は記録側のユーザー応答への付加に成功した後で通知済みにする。表示側での閲覧は通知済みにしない。公開export本文やPDFには実行者個人の通知を含めない。</li>
         <li>コマンドエラーは入力形式、PDFフォント、添付サイズ、データベース、Discord通信などの種別に分類し、原因と対処を Embed で説明する。秘密情報や認証情報は表示しない。</li>
         <li><code>revert</code> は直前の成功した変更操作を1件取り消し、操作内容と対象記録を Embed で説明する。<code>revert</code> 自体は履歴に積まれないため、連続実行では過去の変更を順に取り消せる。</li>
         <li>表示内容は簡潔にし、記録ID、時刻、時間、備考を中心とする。</li>
@@ -694,47 +696,26 @@ duration        = max(effective_end - effective_start, 0)</code></pre>
     </section>
 
     <section>
-      <h2>11. v1.0のモジュール分割</h2>
-      <pre><code>src/
-├── main.rs
-├── lib.rs
-├── config.rs
-├── channel_status.rs
-├── framework_error.rs
-├── commands/
-│   ├── mod.rs
-│   ├── attendance.rs
-│   ├── attendance/
-│   │   ├── common.rs
-│   │   ├── daily.rs
-│   │   ├── guarded.rs
-│   │   └── query.rs
-│   └── attendance_export.rs
-├── attendance/
-│   ├── mod.rs
-│   ├── model.rs
-│   ├── service.rs
-│   └── aggregation.rs
-├── attendance_export.rs
-├── attendance_export/
-│   └── pdf.rs
-├── repository/
-│   ├── mod.rs
-│   ├── model.rs
-│   ├── session.rs
-│   ├── change.rs
-│   ├── confirmation.rs
-│   ├── auto_end.rs
-│   ├── profile.rs
-│   ├── transaction.rs
-│   └── tests.rs
-├── presentation/
-│   ├── mod.rs
-│   ├── embeds.rs
-│   └── status_topic.rs
-└── time.rs</code></pre>
-
-      <p><code>main.rs</code> は起動と依存関係の組み立てに限定する。<code>commands</code> はDiscord interaction、<code>attendance</code> はdomain logic、<code>repository</code> は責務別のSQLite操作、<code>presentation</code> はEmbedとステータス表示、<code>framework_error.rs</code> は利用者向けエラー分類を担当する。月間集計や時間重複計算はDiscordに依存しない純粋関数として実装する。</p>
+      <h2>11. 記録系と表示系の workspace 分割</h2>
+      <pre><code>src/                         # discord-attendance-bot（記録 binary + 保守 binary）
+├── main.rs / lib.rs          # 記録プロセスの起動
+├── commands/                # 記録・プロフィール変更 command
+├── attendance/service.rs    # mutation domain service
+├── repository/              # write transaction / 確認 / 取り消し
+├── auto_end.rs              # 起動時復旧・自動終了 scheduler
+├── maintenance.rs           # backup / verify / restore
+└── presentation/            # 記録応答・確認の最小 Embed
+crates/
+├── attendance-shared/       # モデル / 時刻 / 集計 / 文字 / 設定
+├── attendance-query/        # SELECT / readonly handle / schema 検査
+└── attendance-view/         # 別 Application の表示 binary
+    └── src/
+        ├── commands/        # /attendanceview
+        ├── presentation/    # 履歴・集計・名簿 Embed
+        ├── channel_status.rs
+        └── attendance_export/ # CSV / PDF
+migrations/                  # 記録プロセスだけが適用</code></pre>
+      <p>表示側から記録 service への依存はなく、記録側は PDF・view に依存しない。共通 SELECT とデータ型は writer と reader で再利用する。表示側は接続 pool を隠した readonly handle を使い、Docker では DB volume も読み取り専用とする。移行・schema 互換性・制約は <a href="docs/process-separation.md">分離設計</a> を参照。</p>
     </section>
 
     <section>
