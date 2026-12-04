@@ -38,7 +38,7 @@ async fn writer(dir: &Path, anchored: bool) -> anyhow::Result<()> {
         .fetch_one(&pool)
         .await?;
     ensure!(
-        version == "3.51.3",
+        version == "3.54.1",
         "update probe evidence for SQLite {version}"
     );
     println!("SQLite {version}, SQLx 0.9, anchored={anchored}");

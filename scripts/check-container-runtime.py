@@ -64,8 +64,9 @@ try:
         stage(writer, 0)
         _, result = reader(volume, 1)
         if not anchored:
-            # SQLite 3.51.3/SQLx on a readonly Docker mount reports CANTOPEN (14)
-            # at the first read; other SQLite builds report READONLY_DIRECTORY.
+            # SQLite 3.51.3 and 3.54.1/SQLx on a readonly mount report
+            # CANTOPEN (14) at the first read; other SQLite builds report
+            # READONLY_DIRECTORY.
             # The writer already proved sidecars disappeared after pool size=0.
             codes = {int(code) for code in re.findall(r"\(code: (\d+)\)", result.stdout)}
             assert result.returncode != 0 and codes & {8, 14, 1544}, result.stdout

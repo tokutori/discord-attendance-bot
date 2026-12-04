@@ -132,7 +132,7 @@ cargo run --locked -p discord-attendance-bot --bin discord-attendance-bot -- tes
 cargo run --locked --release -p discord-attendance-bot --bin discord-attendance-bot -- release
 ```
 
-初回起動時にSQLiteファイルとmigration tableを自動作成します。Bot起動時には実行中SQLiteの版を検査し、既知のWAL-reset破損バグの影響を受ける版では起動しません。本リポジトリは修正版SQLite 3.51.3を同梱する`libsqlite3-sys`を固定しています。
+初回起動時にSQLiteファイルとmigration tableを自動作成します。Bot起動時には実行中SQLiteの版を検査し、既知のWAL-reset破損バグの影響を受ける版では起動しません。本リポジトリはWAL-reset破損バグ修正を含むSQLite 3.54.1を同梱する`libsqlite3-sys`を固定しています。
 
 ## 自動終了とステータス表示
 
