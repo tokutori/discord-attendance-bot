@@ -130,7 +130,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "attendance-query"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "attendance-shared",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "attendance-shared"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "attendance-view"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "attendance-query",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "discord-attendance-bot"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "attendance-query",
