@@ -1042,6 +1042,71 @@ async fn moving_the_panel_to_another_channel_clears_the_cleanup_watermark() {
 }
 
 #[tokio::test]
+async fn moving_the_panel_to_another_channel_clears_the_watermark_even_when_activation_fails() {
+    use super::manage::{TransportError, install};
+    let pool = memory().await;
+    super::store::set_cleanup_watermark(&pool, 1, 123_456)
+        .await
+        .unwrap();
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::Failed));
+    // Activation fails, so the registration rolls back to the old panel.
+    let failed = install(&pool, 1, 9, 4, &mut http).await;
+    assert!(failed.is_err());
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(source()));
+    // The old channel's watermark is already cleared: it was cleared at
+    // registration, before activation, so a stop in between cannot leave
+    // it behind (#43).
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn cleanup_scans_the_full_history_after_a_failed_channel_move() {
+    use super::manage::{MessageSummary, TransportError, cleanup_old_bot_messages, install};
+    let pool = memory().await;
+    super::store::set_cleanup_watermark(&pool, 1, 123_456)
+        .await
+        .unwrap();
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::Failed));
+    assert!(install(&pool, 1, 9, 4, &mut http).await.is_err());
+    // Retry succeeds and moves the panel to the new channel.
+    install(&pool, 1, 9, 4, &mut http).await.unwrap();
+    assert_eq!(
+        location(&pool, 1).await.unwrap(),
+        Some(Location {
+            channel_id: 9,
+            message_id: 1000,
+            ..source()
+        })
+    );
+    // An old bot message in the new channel, below the previous
+    // watermark. It is only found when the next cleanup scans the full
+    // history instead of stopping at the old channel's boundary.
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    let mut http = FakeTransport {
+        history: vec![MessageSummary {
+            id: 100_000,
+            author_id: 4,
+            pinned: false,
+        }],
+        ..Default::default()
+    };
+    let cleanup = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(cleanup.deleted, 1);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        Some(boundary)
+    );
+}
+
+#[tokio::test]
 async fn cleanup_keeps_the_registered_panel_when_replacement_fails() {
     use super::manage::{MessageSummary, TransportError, cleanup_old_bot_messages};
     let pool = memory().await;
