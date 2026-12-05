@@ -4,6 +4,7 @@ pub mod attendance;
 pub mod commands;
 pub mod framework_error;
 pub mod maintenance;
+pub mod migrations;
 pub mod panel;
 pub mod presentation;
 pub mod profile_csv;
