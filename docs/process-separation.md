@@ -58,9 +58,9 @@ Discord の bulk overwrite は Application ごとの登録一覧を置換する�
 - pool/connection/任意 SQL の実行 API を表示用 `ReadDatabase` から公開しない。
 - 書き込み可能 pool を表示用 handle に変換する API は設けない。
 - 読取は結果をメモリへ取得して接続を返してから表示・PDF 生成を行う。生成中に read transaction を保持しない。
-- 起動時に SQLx migration 台帳が `version=1, success=true` の1行のみであることと、必要なテーブル・列を検査する。
+- 起動時に SQLx migration 台帳が `version=1・2, success=true` の2行であることと、必要なテーブル・列を検査する。
   未作成・未移行・非対応の DB は表示側だけ起動失敗し、migration は実行しない。
-- 試作中は初期 migration に統合し、query の必須テーブル・列の検査とテストも更新する。旧テストDBの互換性は保証しない。データを維持する運用の開始後は migration を連番で追加する。
+- 適用済み migration は変更せず、schema 変更は連番で追加する。query の必須テーブル・列の検査とテストもあわせて更新する。開発中に 0001 へ統合されていた列は 0002 として分離し、統合版 0001 を適用済みのDBは記録側の起動時修復で移行する（#48）。
   schema 更新時は view を停止してから core を更新し、対応する view を起動する。
   起動済み view に対する schema の自動再交渉は行わない。
 
