@@ -1,0 +1,255 @@
+//! Schema migrations and the one-time repair for databases that applied
+//! a development variant of the initial migration (#48).
+//!
+//! During development, new columns were folded into
+//! `0001_initial_schema.sql` (school_year in #28, department_course in
+//! #33, cleanup_watermark in #43). sqlx validates the checksum of every
+//! applied migration, so a database created with the original 0001
+//! refused to start once 0001 changed, and a database created with a
+//! folded 0001 breaks the same way now that 0001 is frozen again.
+//!
+//! The rules from here on:
+//! - an applied migration file is never modified again;
+//! - schema changes ship as new numbered migration files (0002 covers
+//!   the folded columns for databases on the original 0001);
+//! - a database whose version-1 checksum differs from the frozen 0001
+//!   applied one of the folded variants. Its schema is already at or
+//!   past 0002 for the two affected tables, so [`run`] rebuilds those
+//!   tables into the exact shape the migration chain produces, keeps
+//!   every row, and aligns the migration ledger before sqlx validates
+//!   it. No other database state takes the repair path.
+
+use anyhow::Context as _;
+use sqlx::{Connection as _, SqliteConnection, SqlitePool};
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Tables whose definitions the folded 0001 variants changed.
+const REPAIRED_TABLES: [&str; 2] = ["attendance_user_profiles", "attendance_panels"];
+
+/// Runs every pending migration, repairing a folded-0001 database first
+/// so sqlx's checksum validation sees the frozen ledger.
+pub async fn run(pool: &SqlitePool) -> anyhow::Result<()> {
+    repair_folded_initial_schema(pool).await?;
+    MIGRATOR
+        .run(pool)
+        .await
+        .context("database migration failed")?;
+    Ok(())
+}
+
+async fn repair_folded_initial_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    let mut connection = pool
+        .acquire()
+        .await
+        .context("failed to acquire a migration connection")?;
+    let ledger_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if !ledger_exists {
+        return Ok(());
+    }
+    let applied: Option<(bool, Vec<u8>)> =
+        sqlx::query_as("SELECT success, checksum FROM _sqlx_migrations WHERE version = 1")
+            .fetch_optional(&mut *connection)
+            .await?;
+    let Some((success, checksum)) = applied else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        success,
+        "migration 1 is recorded as failed; restore the database from a backup before retrying"
+    );
+    let initial = MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 1)
+        .context("migration 1 is missing from the embedded migrator")?;
+    if checksum == initial.checksum.to_vec() {
+        return Ok(());
+    }
+    tracing::warn!(
+        "version 1 was applied from a modified initial schema; rebuilding the affected tables and aligning the migration ledger (#48)"
+    );
+    let canonical = canonical_schema().await?;
+    // Foreign-key enforcement is per connection and cannot change inside
+    // a transaction. The two rebuilt tables are neither parents nor
+    // children of any foreign key, but keep enforcement off while their
+    // definitions are swapped, as a table rebuild normally requires.
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *connection)
+        .await?;
+    let result = repair_in_transaction(&mut connection, &canonical).await;
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *connection)
+        .await?;
+    result
+}
+
+async fn repair_in_transaction(
+    connection: &mut SqliteConnection,
+    canonical: &[CanonicalObject],
+) -> anyhow::Result<()> {
+    let mut tx = connection
+        .begin()
+        .await
+        .context("failed to start the schema repair transaction")?;
+    for table in REPAIRED_TABLES {
+        rebuild_table(&mut tx, canonical, table).await?;
+    }
+    let initial = MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 1)
+        .context("migration 1 is missing from the embedded migrator")?;
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1")
+        .bind(initial.checksum.to_vec())
+        .execute(&mut *tx)
+        .await?;
+    // The rebuilt schema already includes everything 0002 adds, so the
+    // migration is recorded as applied instead of running its ALTERs a
+    // second time.
+    if let Some(migration) = MIGRATOR.iter().find(|migration| migration.version == 2) {
+        let recorded: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 2)")
+                .fetch_one(&mut *tx)
+                .await?;
+        if !recorded {
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations \
+                 (version, description, installed_on, success, checksum, execution_time) \
+                 VALUES (?, ?, CURRENT_TIMESTAMP, TRUE, ?, 0)",
+            )
+            .bind(migration.version)
+            .bind(migration.description.as_ref())
+            .bind(migration.checksum.to_vec())
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit()
+        .await
+        .context("failed to commit the schema repair")?;
+    Ok(())
+}
+
+struct CanonicalObject {
+    kind: String,
+    name: String,
+    table: String,
+    sql: String,
+}
+
+/// The schema the embedded migration chain produces, read from a scratch
+/// in-memory database so the repair target can never drift from the
+/// migration files themselves.
+async fn canonical_schema() -> anyhow::Result<Vec<CanonicalObject>> {
+    let mut memory = SqliteConnection::connect("sqlite::memory:")
+        .await
+        .context("failed to open the scratch schema database")?;
+    MIGRATOR
+        .run(&mut memory)
+        .await
+        .context("failed to build the canonical schema")?;
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master \
+         WHERE sql IS NOT NULL AND tbl_name IN ('attendance_user_profiles', 'attendance_panels') \
+         ORDER BY type, name",
+    )
+    .fetch_all(&mut memory)
+    .await?;
+    memory.close().await.ok();
+    Ok(rows
+        .into_iter()
+        .map(|(kind, name, table, sql)| CanonicalObject {
+            kind,
+            name,
+            table,
+            sql,
+        })
+        .collect())
+}
+
+async fn rebuild_table(
+    tx: &mut SqliteConnection,
+    canonical: &[CanonicalObject],
+    table: &str,
+) -> anyhow::Result<()> {
+    let target = canonical
+        .iter()
+        .find(|object| object.kind == "table" && object.name == table)
+        .with_context(|| format!("canonical schema has no table {table}"))?;
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind(table)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(current) = current else {
+        // The ledger claims 0001 ran, so a missing table means the
+        // database is damaged in a way this repair does not guess at.
+        anyhow::bail!("table {table} is missing although migration 1 is recorded as applied");
+    };
+    if current == target.sql {
+        return Ok(());
+    }
+    // The statements below interpolate identifiers only: table names
+    // come from REPAIRED_TABLES and sqlite_master, column names from
+    // PRAGMA table_info of those tables, and index definitions from
+    // sqlite_master. No user input reaches them, hence AssertSqlSafe.
+    //
+    // The old table is renamed out of the way and the replacement is
+    // created under the final name: renaming a table INTO place would
+    // make SQLite rewrite the stored definition with a quoted name,
+    // which the backup verification compares byte for byte.
+    let staging = format!("{table}__migration_old");
+    let body = target
+        .sql
+        .split_once('(')
+        .map(|(_, body)| body)
+        .with_context(|| format!("canonical definition of {table} has no column list"))?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {table} RENAME TO {staging}"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {table} ({body}")))
+        .execute(&mut *tx)
+        .await?;
+    let old_columns = column_names(tx, &staging).await?;
+    let new_columns = column_names(tx, table).await?;
+    let shared: Vec<&str> = new_columns
+        .iter()
+        .map(String::as_str)
+        .filter(|column| old_columns.iter().any(|old| old == column))
+        .collect();
+    anyhow::ensure!(
+        !shared.is_empty(),
+        "table {table} shares no columns with its canonical definition"
+    );
+    let columns = shared.join(", ");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} ({columns}) SELECT {columns} FROM {staging}"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {staging}")))
+        .execute(&mut *tx)
+        .await?;
+    for object in canonical
+        .iter()
+        .filter(|object| object.kind == "index" && object.table == table)
+    {
+        sqlx::query(sqlx::AssertSqlSafe(object.sql.clone()))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn column_names(tx: &mut SqliteConnection, table: &str) -> anyhow::Result<Vec<String>> {
+    let rows: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
+            .fetch_all(&mut *tx)
+            .await?;
+    Ok(rows.into_iter().map(|row| row.1).collect())
+}
