@@ -55,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let sqlite_version = database::validate_runtime_sqlite(&database).await?;
     info!(%sqlite_version, "validated SQLite runtime version");
-    sqlx::migrate!("./migrations").run(&database).await?;
+    discord_attendance_bot::migrations::run(&database).await?;
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {

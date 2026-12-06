@@ -68,7 +68,7 @@ pub async fn backup_database(source: &Path, destination: &Path) -> anyhow::Resul
 
 const SCHEMA_SQL: &str = "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name";
 type SchemaObject = (String, String, String, Option<String>);
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+use crate::migrations::MIGRATOR;
 
 async fn verify_connection(connection: &mut SqliteConnection) -> anyhow::Result<()> {
     let version: String = sqlx::query_scalar("SELECT sqlite_version()")
