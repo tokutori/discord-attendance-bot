@@ -18,11 +18,23 @@
 //!   tables into the exact shape the migration chain produces, keeps
 //!   every row, and aligns the migration ledger before sqlx validates
 //!   it. No other database state takes the repair path.
+//! - the repair aligns the ledger only up to [`REPAIR_TARGET_VERSION`],
+//!   so its rebuild target is built from the migrations up to that
+//!   version alone. Later migrations must still apply normally after
+//!   the repair; building the target from the whole chain would give
+//!   the rebuilt tables columns a later migration then tries to add
+//!   again (#51).
 
 use anyhow::Context as _;
+use sqlx::migrate::Migrator;
 use sqlx::{Connection as _, SqliteConnection, SqlitePool};
 
-pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// The newest migration the folded-0001 repair accounts for: the
+/// rebuilt tables already contain everything up to this version, so
+/// the repair records it as applied instead of running it.
+const REPAIR_TARGET_VERSION: i64 = 2;
 
 /// Tables whose definitions the folded 0001 variants changed.
 const REPAIRED_TABLES: [&str; 2] = ["attendance_user_profiles", "attendance_panels"];
@@ -30,15 +42,26 @@ const REPAIRED_TABLES: [&str; 2] = ["attendance_user_profiles", "attendance_pane
 /// Runs every pending migration, repairing a folded-0001 database first
 /// so sqlx's checksum validation sees the frozen ledger.
 pub async fn run(pool: &SqlitePool) -> anyhow::Result<()> {
-    repair_folded_initial_schema(pool).await?;
-    MIGRATOR
+    run_with(pool, &MIGRATOR).await
+}
+
+/// [`run`] with an explicit migration chain. Production always passes
+/// the embedded [`MIGRATOR`]; tests pass chains that add hypothetical
+/// future migrations to prove the repair stays correct as the chain
+/// grows (#51).
+pub async fn run_with(pool: &SqlitePool, migrator: &Migrator) -> anyhow::Result<()> {
+    repair_folded_initial_schema(pool, migrator).await?;
+    migrator
         .run(pool)
         .await
         .context("database migration failed")?;
     Ok(())
 }
 
-async fn repair_folded_initial_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+async fn repair_folded_initial_schema(
+    pool: &SqlitePool,
+    migrator: &Migrator,
+) -> anyhow::Result<()> {
     let mut connection = pool
         .acquire()
         .await
@@ -62,17 +85,17 @@ async fn repair_folded_initial_schema(pool: &SqlitePool) -> anyhow::Result<()> {
         success,
         "migration 1 is recorded as failed; restore the database from a backup before retrying"
     );
-    let initial = MIGRATOR
+    let initial = migrator
         .iter()
         .find(|migration| migration.version == 1)
-        .context("migration 1 is missing from the embedded migrator")?;
+        .context("migration 1 is missing from the migration chain")?;
     if checksum == initial.checksum.to_vec() {
         return Ok(());
     }
     tracing::warn!(
         "version 1 was applied from a modified initial schema; rebuilding the affected tables and aligning the migration ledger (#48)"
     );
-    let canonical = canonical_schema().await?;
+    let canonical = canonical_schema(migrator).await?;
     // Foreign-key enforcement is per connection and cannot change inside
     // a transaction. The two rebuilt tables are neither parents nor
     // children of any foreign key, but keep enforcement off while their
@@ -80,7 +103,7 @@ async fn repair_folded_initial_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&mut *connection)
         .await?;
-    let result = repair_in_transaction(&mut connection, &canonical).await;
+    let result = repair_in_transaction(&mut connection, migrator, &canonical).await;
     sqlx::query("PRAGMA foreign_keys = ON")
         .execute(&mut *connection)
         .await?;
@@ -89,6 +112,7 @@ async fn repair_folded_initial_schema(pool: &SqlitePool) -> anyhow::Result<()> {
 
 async fn repair_in_transaction(
     connection: &mut SqliteConnection,
+    migrator: &Migrator,
     canonical: &[CanonicalObject],
 ) -> anyhow::Result<()> {
     let mut tx = connection
@@ -98,20 +122,24 @@ async fn repair_in_transaction(
     for table in REPAIRED_TABLES {
         rebuild_table(&mut tx, canonical, table).await?;
     }
-    let initial = MIGRATOR
+    let initial = migrator
         .iter()
         .find(|migration| migration.version == 1)
-        .context("migration 1 is missing from the embedded migrator")?;
+        .context("migration 1 is missing from the migration chain")?;
     sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1")
         .bind(initial.checksum.to_vec())
         .execute(&mut *tx)
         .await?;
-    // The rebuilt schema already includes everything 0002 adds, so the
-    // migration is recorded as applied instead of running its ALTERs a
-    // second time.
-    if let Some(migration) = MIGRATOR.iter().find(|migration| migration.version == 2) {
+    // The rebuilt schema already includes everything the repair-target
+    // migration adds, so it is recorded as applied instead of running
+    // its ALTERs a second time.
+    if let Some(migration) = migrator
+        .iter()
+        .find(|migration| migration.version == REPAIR_TARGET_VERSION)
+    {
         let recorded: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 2)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
+                .bind(REPAIR_TARGET_VERSION)
                 .fetch_one(&mut *tx)
                 .await?;
         if !recorded {
@@ -140,14 +168,29 @@ struct CanonicalObject {
     sql: String,
 }
 
-/// The schema the embedded migration chain produces, read from a scratch
-/// in-memory database so the repair target can never drift from the
-/// migration files themselves.
-async fn canonical_schema() -> anyhow::Result<Vec<CanonicalObject>> {
+/// The schema the migration chain produces up to
+/// [`REPAIR_TARGET_VERSION`], read from a scratch in-memory database so
+/// the repair target can never drift from the migration files
+/// themselves. Migrations past the target are excluded on purpose:
+/// they run against the real database after the repair, so their
+/// changes must not be part of the rebuild target (#51).
+async fn canonical_schema(migrator: &Migrator) -> anyhow::Result<Vec<CanonicalObject>> {
     let mut memory = SqliteConnection::connect("sqlite::memory:")
         .await
         .context("failed to open the scratch schema database")?;
-    MIGRATOR
+    let up_to_target = Migrator {
+        migrations: migrator
+            .iter()
+            .filter(|migration| migration.version <= REPAIR_TARGET_VERSION)
+            .cloned()
+            .collect(),
+        ignore_missing: migrator.ignore_missing,
+        locking: migrator.locking,
+        no_tx: migrator.no_tx,
+        table_name: migrator.table_name.clone(),
+        create_schemas: migrator.create_schemas.clone(),
+    };
+    up_to_target
         .run(&mut memory)
         .await
         .context("failed to build the canonical schema")?;
