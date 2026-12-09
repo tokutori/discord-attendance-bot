@@ -291,6 +291,83 @@ async fn repair_with_a_future_migration_applies_it_afterwards() {
     assert_eq!(sessions, 1);
 }
 
+/// Startup migration is serialized with BEGIN IMMEDIATE, so two
+/// processes starting together both succeed instead of racing the
+/// chain (#53).
+#[tokio::test]
+async fn concurrent_runs_on_a_folded_database_both_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, path) = historical_database(dir.path(), MODIFIED_FINAL).await;
+    sqlx::query(
+        "INSERT INTO attendance_user_profiles \
+         (guild_id, user_id, school_year, department_course, real_name, created_at, updated_at) \
+         VALUES (1, 2, 2, '機械科学コース', '山田太郎', 10, 10)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let pool_a = pool_for(&path).await;
+    let pool_b = pool_for(&path).await;
+    let (a, b) = tokio::join!(migrations::run(&pool_a), migrations::run(&pool_b));
+    a.unwrap();
+    b.unwrap();
+    pool_a.close().await;
+    pool_b.close().await;
+    maintenance::verify_database(&path).await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_runs_on_a_fresh_database_both_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attendance.db");
+    let pool_a = pool_for(&path).await;
+    let pool_b = pool_for(&path).await;
+    let (a, b) = tokio::join!(migrations::run(&pool_a), migrations::run(&pool_b));
+    a.unwrap();
+    b.unwrap();
+}
+
+/// A database whose tables were created outside the migration chain
+/// has no ledger; it is rejected with an explanation, not a raw
+/// CREATE TABLE failure (#54).
+#[tokio::test]
+async fn tables_without_a_ledger_are_rejected_with_an_explanation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attendance.db");
+    let pool = pool_for(&path).await;
+    sqlx::raw_sql(ORIGINAL).execute(&pool).await.unwrap();
+    let error = migrations::run(&pool).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("no migration ledger"), "{message}");
+}
+
+/// A migration failure is reported once, without the repeated
+/// database error the anyhow chain used to produce (#56).
+#[tokio::test]
+async fn migration_failure_is_reported_without_duplication() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken_dir = dir.path().join("broken-migrations");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    std::fs::write(broken_dir.join("0001_initial_schema.sql"), ORIGINAL).unwrap();
+    std::fs::write(
+        broken_dir.join("0002_profile_fields_and_cleanup_watermark.sql"),
+        PROFILE_FIELDS,
+    )
+    .unwrap();
+    std::fs::write(
+        broken_dir.join("0003_broken.sql"),
+        "ALTER TABLE no_such_table ADD COLUMN example INTEGER;\n",
+    )
+    .unwrap();
+    let broken = sqlx::migrate::Migrator::new(broken_dir).await.unwrap();
+    let path = dir.path().join("attendance.db");
+    let pool = pool_for(&path).await;
+    let error = migrations::run_with(&pool, &broken).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert_eq!(message.matches("no such table").count(), 1, "{message}");
+}
+
 #[tokio::test]
 async fn fresh_database_initializes_and_verifies() {
     let dir = tempfile::tempdir().unwrap();
