@@ -1,7 +1,9 @@
 //! Upgrades from every database state the folded 0001 produced (#48):
-//! the original 0001, the school_year-only variant, and the final folded
-//! variant must all reach the current schema with their data intact and
-//! pass the same verification a fresh database passes.
+//! the original 0001 and all three folded variants must reach the
+//! current schema with their data intact and pass the same
+//! verification a fresh database passes. States the repair does not
+//! know — an unknown checksum, or a schema that drifted from the known
+//! variant — are refused without changes (#59).
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +13,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 const MODIFIED_FINAL: &str = include_str!("fixtures/0001_modified_final.sql");
 const SCHOOL_YEAR_ONLY: &str = include_str!("fixtures/0001_school_year_only.sql");
+const SCHOOL_YEAR_AND_DEPARTMENT: &str =
+    include_str!("fixtures/0001_school_year_and_department.sql");
 const ORIGINAL: &str = include_str!("../migrations/0001_initial_schema.sql");
 const PROFILE_FIELDS: &str =
     include_str!("../migrations/0002_profile_fields_and_cleanup_watermark.sql");
@@ -157,6 +161,182 @@ async fn upgrade_from_school_year_only_0001_preserves_data() {
             .unwrap();
     assert_eq!(watermark, None);
     assert_upgraded(&pool, &path).await;
+}
+
+#[tokio::test]
+async fn upgrade_from_school_year_and_department_0001_preserves_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, path) = historical_database(dir.path(), SCHOOL_YEAR_AND_DEPARTMENT).await;
+    sqlx::query(
+        "INSERT INTO attendance_user_profiles \
+         (guild_id, user_id, school_year, department_course, real_name, created_at, updated_at) \
+         VALUES (1, 2, 5, '機械科学コース', '山田太郎', 10, 10)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO attendance_panels (guild_id, channel_id, message_id, application_id) \
+         VALUES (1, 10, 20, 30)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    insert_session(&pool).await;
+
+    migrations::run(&pool).await.unwrap();
+
+    let profile: (String, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT real_name, school_year, department_course FROM attendance_user_profiles \
+         WHERE guild_id = 1 AND user_id = 2",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        profile,
+        (
+            "山田太郎".to_string(),
+            Some(5),
+            Some("機械科学コース".to_string())
+        )
+    );
+    let watermark: Option<i64> =
+        sqlx::query_scalar("SELECT cleanup_watermark FROM attendance_panels WHERE guild_id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(watermark, None);
+    assert_upgraded(&pool, &path).await;
+}
+
+async fn version_one_checksum(pool: &SqlitePool) -> Vec<u8> {
+    sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = 1")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A variant of 0001 this repair never shipped (here: a known variant
+/// plus a trailing comment) has an unknown checksum. It is refused,
+/// and the database is left exactly as it was (#59).
+#[tokio::test]
+async fn unknown_variant_is_refused_without_changing_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let unknown = format!("{SCHOOL_YEAR_ONLY}\n-- local tweak\n");
+    let (pool, _path) = historical_database(dir.path(), &unknown).await;
+    sqlx::query(
+        "INSERT INTO attendance_user_profiles \
+         (guild_id, user_id, school_year, real_name, created_at, updated_at) \
+         VALUES (1, 2, 3, '山田太郎', 10, 10)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let checksum_before = version_one_checksum(&pool).await;
+
+    let error = migrations::run(&pool).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("unknown variant"), "{message}");
+
+    assert_eq!(version_one_checksum(&pool).await, checksum_before);
+    let profile: (i64, String) = sqlx::query_as(
+        "SELECT school_year, real_name FROM attendance_user_profiles \
+         WHERE guild_id = 1 AND user_id = 2",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(profile, (3, "山田太郎".to_string()));
+}
+
+/// The checksum can be a known variant while the schema drifted
+/// afterwards (here: a column added by hand). The structure check
+/// refuses the repair and leaves the database untouched (#59).
+#[tokio::test]
+async fn drifted_schema_is_refused_without_changing_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, _path) = historical_database(dir.path(), MODIFIED_FINAL).await;
+    sqlx::query("ALTER TABLE attendance_user_profiles ADD COLUMN extra_note TEXT")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attendance_user_profiles \
+         (guild_id, user_id, school_year, real_name, extra_note, created_at, updated_at) \
+         VALUES (1, 2, 3, '山田太郎', 'note', 10, 10)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let checksum_before = version_one_checksum(&pool).await;
+
+    let error = migrations::run(&pool).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("does not match the known variant"),
+        "{message}"
+    );
+
+    assert_eq!(version_one_checksum(&pool).await, checksum_before);
+    let note: Option<String> = sqlx::query_scalar(
+        "SELECT extra_note FROM attendance_user_profiles WHERE guild_id = 1 AND user_id = 2",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(note, Some("note".to_string()));
+}
+
+/// A failure halfway through the repair (here: the staging name for
+/// the second table is already taken, after the first table was
+/// rebuilt) rolls the whole startup transaction back (#59).
+#[tokio::test]
+async fn failed_repair_rolls_back_completely() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, _path) = historical_database(dir.path(), MODIFIED_FINAL).await;
+    sqlx::query(
+        "INSERT INTO attendance_user_profiles \
+         (guild_id, user_id, school_year, department_course, real_name, created_at, updated_at) \
+         VALUES (1, 2, 2, '機械科学コース', '山田太郎', 10, 10)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO attendance_panels \
+         (guild_id, channel_id, message_id, application_id, cleanup_watermark) \
+         VALUES (1, 10, 20, 30, 12345)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE attendance_panels__migration_old (dummy INTEGER)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let checksum_before = version_one_checksum(&pool).await;
+
+    migrations::run(&pool).await.unwrap_err();
+
+    assert_eq!(version_one_checksum(&pool).await, checksum_before);
+    // The first table was rebuilt before the failure; the rollback
+    // must have restored its folded shape and its rows.
+    let profile: (i64, String) = sqlx::query_as(
+        "SELECT school_year, department_course FROM attendance_user_profiles \
+         WHERE guild_id = 1 AND user_id = 2",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(profile, (2, "機械科学コース".to_string()));
+    let staging_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name = 'attendance_user_profiles__migration_old'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(staging_left, 0);
 }
 
 #[tokio::test]
