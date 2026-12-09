@@ -69,8 +69,18 @@ async fn validate_schema(pool: &SqlitePool) -> anyhow::Result<()> {
             .fetch_all(pool)
             .await
             .context("attendance DB has not been migrated by core")?;
+    // Forward-compatible ledger check (#55): the recorded versions
+    // must be contiguous from 1, all successful, and include the
+    // versions this reader's contract depends on (1 and 2). Migrations
+    // added later are additive by policy, so a newer core may record
+    // versions past 2 without breaking this reader; the contract
+    // probes below still verify the columns actually read.
+    let contiguous_and_successful = versions
+        .iter()
+        .enumerate()
+        .all(|(index, (version, success))| *version == index as i64 + 1 && *success);
     ensure!(
-        versions == [(1, true), (2, true)],
+        versions.len() >= 2 && contiguous_and_successful,
         "unsupported attendance schema; core and view must use the current migration chain"
     );
     // Check the actual read contract as well as the migration ledger.

@@ -126,6 +126,45 @@ async fn missing_unmigrated_or_incompatible_database_is_rejected_without_migrati
 }
 
 #[tokio::test]
+async fn ledger_with_a_future_version_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dummy.db");
+    let writer = fixture(&path).await;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations \
+         (version, description, installed_on, success, checksum, execution_time) \
+         VALUES (3, 'future', CURRENT_TIMESTAMP, TRUE, X'00', 0)",
+    )
+    .execute(&writer)
+    .await
+    .unwrap();
+    let reader = ReadDatabase::open_file(&path).await.unwrap();
+    reader.pool.close().await;
+    writer.close().await;
+}
+
+#[tokio::test]
+async fn ledger_with_a_gap_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dummy.db");
+    let writer = fixture(&path).await;
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 2")
+        .execute(&writer)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations \
+         (version, description, installed_on, success, checksum, execution_time) \
+         VALUES (3, 'future', CURRENT_TIMESTAMP, TRUE, X'00', 0)",
+    )
+    .execute(&writer)
+    .await
+    .unwrap();
+    assert!(ReadDatabase::open_file(&path).await.is_err());
+    writer.close().await;
+}
+
+#[tokio::test]
 async fn initial_schema_requires_panel_tables_and_successful_ledger() {
     for statement in [
         "DROP TABLE attendance_panels",

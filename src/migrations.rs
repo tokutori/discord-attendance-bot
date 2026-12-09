@@ -24,10 +24,16 @@
 //!   the repair; building the target from the whole chain would give
 //!   the rebuilt tables columns a later migration then tries to add
 //!   again (#51).
+//! - the whole startup migration runs under one `BEGIN IMMEDIATE`
+//!   transaction, because sqlx's SQLite migrator takes no lock of its
+//!   own and concurrent starters would otherwise race the chain
+//!   (#53). A database that has application tables but no migration
+//!   ledger was not initialized by this application and is rejected
+//!   with an explanation instead of a raw CREATE TABLE failure (#54).
 
 use anyhow::Context as _;
 use sqlx::migrate::Migrator;
-use sqlx::{Connection as _, SqliteConnection, SqlitePool};
+use sqlx::{Connection as _, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -50,33 +56,110 @@ pub async fn run(pool: &SqlitePool) -> anyhow::Result<()> {
 /// future migrations to prove the repair stays correct as the chain
 /// grows (#51).
 pub async fn run_with(pool: &SqlitePool, migrator: &Migrator) -> anyhow::Result<()> {
-    repair_folded_initial_schema(pool, migrator).await?;
-    migrator
-        .run(pool)
-        .await
-        .context("database migration failed")?;
-    Ok(())
-}
-
-async fn repair_folded_initial_schema(
-    pool: &SqlitePool,
-    migrator: &Migrator,
-) -> anyhow::Result<()> {
     let mut connection = pool
         .acquire()
         .await
         .context("failed to acquire a migration connection")?;
+    // Both pragmas are per connection and cannot change inside a
+    // transaction, so they are set before the serialized section: a
+    // generous busy timeout lets a concurrent starter wait for the
+    // lock below, and the repair swaps table definitions, which is
+    // done with foreign-key enforcement off (the two rebuilt tables
+    // are neither parents nor children of any foreign key).
+    sqlx::query("PRAGMA busy_timeout = 30000")
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *connection)
+        .await?;
+    let result = run_serialized(&mut connection, migrator).await;
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *connection)
+        .await
+        .ok();
+    result
+}
+
+/// Runs the repair check and the migration chain under one
+/// `BEGIN IMMEDIATE` transaction. sqlx's SQLite migrator takes no
+/// lock of its own, so without this, two processes starting together
+/// race the chain and one fails on objects the other just created
+/// (#53). Holding the write lock from the start serializes starters:
+/// the second waits on busy timeout, then sees the finished ledger.
+async fn run_serialized(
+    connection: &mut SqliteConnection,
+    migrator: &Migrator,
+) -> anyhow::Result<()> {
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("failed to start the migration transaction")?;
+    let result = run_in_transaction(&mut tx, migrator).await;
+    match result {
+        Ok(()) => {
+            tx.commit()
+                .await
+                .context("failed to commit the migration transaction")?;
+            Ok(())
+        }
+        Err(error) => {
+            tx.rollback().await.ok();
+            Err(error)
+        }
+    }
+}
+
+async fn run_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
+    migrator: &Migrator,
+) -> anyhow::Result<()> {
+    repair_folded_initial_schema(tx, migrator).await?;
+    migrator
+        .run(&mut *tx)
+        .await
+        .map_err(flatten_migrate_error)?;
+    Ok(())
+}
+
+/// Reports a migration failure as a single message. The migrate
+/// error's own display already embeds the database error, so keeping
+/// the anyhow source chain as well would print it repeatedly (#56).
+fn flatten_migrate_error(error: sqlx::migrate::MigrateError) -> anyhow::Error {
+    anyhow::anyhow!("database migration failed: {error}")
+}
+
+async fn repair_folded_initial_schema(
+    tx: &mut Transaction<'_, Sqlite>,
+    migrator: &Migrator,
+) -> anyhow::Result<()> {
     let ledger_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
     )
-    .fetch_one(&mut *connection)
+    .fetch_one(&mut **tx)
     .await?;
     if !ledger_exists {
+        // A database with application tables but no ledger was not
+        // initialized through this migration chain; running the chain
+        // anyway would only fail on the first CREATE TABLE. Refuse
+        // with the actual state instead (#54).
+        let app_tables_exist: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN \
+             ('attendance_sessions', 'attendance_changes', 'attendance_user_profiles', \
+              'attendance_panels', 'attendance_auto_end_events'))",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        anyhow::ensure!(
+            !app_tables_exist,
+            "database contains attendance tables but no migration ledger (_sqlx_migrations); \
+             it was not initialized by this application or its ledger was lost — \
+             restore the database from a backup, or remove it and start from a new database"
+        );
         return Ok(());
     }
     let applied: Option<(bool, Vec<u8>)> =
         sqlx::query_as("SELECT success, checksum FROM _sqlx_migrations WHERE version = 1")
-            .fetch_optional(&mut *connection)
+            .fetch_optional(&mut **tx)
             .await?;
     let Some((success, checksum)) = applied else {
         return Ok(());
@@ -96,18 +179,7 @@ async fn repair_folded_initial_schema(
         "version 1 was applied from a modified initial schema; rebuilding the affected tables and aligning the migration ledger (#48)"
     );
     let canonical = canonical_schema(migrator).await?;
-    // Foreign-key enforcement is per connection and cannot change inside
-    // a transaction. The two rebuilt tables are neither parents nor
-    // children of any foreign key, but keep enforcement off while their
-    // definitions are swapped, as a table rebuild normally requires.
-    sqlx::query("PRAGMA foreign_keys = OFF")
-        .execute(&mut *connection)
-        .await?;
-    let result = repair_in_transaction(&mut connection, migrator, &canonical).await;
-    sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(&mut *connection)
-        .await?;
-    result
+    repair_in_transaction(tx, migrator, &canonical).await
 }
 
 async fn repair_in_transaction(
