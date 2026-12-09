@@ -39,6 +39,13 @@ async fn main() -> anyhow::Result<()> {
         .synchronous(synchronous)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
+    // One recording process per database file: a second process would
+    // run the schedulers and the panel housekeeping twice. The lock is
+    // held until this process ends; the read-only view never takes it.
+    let _instance_lock = discord_attendance_bot::instance_lock::acquire(options.get_filename())?;
+    if let Some(lock) = &_instance_lock {
+        info!(lock = %lock.path().display(), "acquired the recording instance lock");
+    }
     // A live process is not enough: the pool may reap every physical connection.
     // Keep a separate autocommit connection open until the client stops so that
     // readonly view mounts can restart even after a long period without commands.

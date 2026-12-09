@@ -3,6 +3,7 @@
 pub mod attendance;
 pub mod commands;
 pub mod framework_error;
+pub mod instance_lock;
 pub mod maintenance;
 pub mod migrations;
 pub mod panel;
