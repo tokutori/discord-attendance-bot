@@ -18,6 +18,14 @@
 //!   tables into the exact shape the migration chain produces, keeps
 //!   every row, and aligns the migration ledger before sqlx validates
 //!   it. No other database state takes the repair path.
+//! - the repair fires only for the known folded variants listed in
+//!   [`KNOWN_FOLDED_VARIANTS`], and only after the affected tables are
+//!   verified to match that variant's schema exactly. An unknown
+//!   checksum or an unexpected schema stops startup without changing
+//!   the database, because rebuilding by shared columns alone would
+//!   silently drop data the canonical schema does not know (#59).
+//!   The repair also verifies row counts, integrity, and foreign keys
+//!   inside its transaction, so a failed check rolls everything back.
 //! - the repair aligns the ledger only up to [`REPAIR_TARGET_VERSION`],
 //!   so its rebuild target is built from the migrations up to that
 //!   version alone. Later migrations must still apply normally after
@@ -32,6 +40,7 @@
 //!   with an explanation instead of a raw CREATE TABLE failure (#54).
 
 use anyhow::Context as _;
+use sha2::{Digest as _, Sha384};
 use sqlx::migrate::Migrator;
 use sqlx::{Connection as _, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
@@ -44,6 +53,40 @@ const REPAIR_TARGET_VERSION: i64 = 2;
 
 /// Tables whose definitions the folded 0001 variants changed.
 const REPAIRED_TABLES: [&str; 2] = ["attendance_user_profiles", "attendance_panels"];
+
+/// One development variant of 0001 that folded later columns into the
+/// initial schema. The repair accepts exactly these variants: a
+/// database is recognized by the SHA-384 of the SQL it applied, which
+/// is the checksum sqlx records in the migration ledger.
+struct FoldedVariant {
+    label: &'static str,
+    sql: &'static str,
+}
+
+/// The folded variants of 0001 that actually shipped during
+/// development (#48). The texts are the historical files themselves,
+/// so a database whose ledger checksum matches none of them applied
+/// something this repair does not know and is refused (#59).
+const KNOWN_FOLDED_VARIANTS: [FoldedVariant; 3] = [
+    FoldedVariant {
+        label: "school_year folded into 0001 (#28)",
+        sql: include_str!("migration_variants/0001_school_year_only.sql"),
+    },
+    FoldedVariant {
+        label: "school_year and department_course folded into 0001 (#28, #33)",
+        sql: include_str!("migration_variants/0001_school_year_and_department.sql"),
+    },
+    FoldedVariant {
+        label: "final folded 0001 (#28, #33, #43)",
+        sql: include_str!("migration_variants/0001_modified_final.sql"),
+    },
+];
+
+/// The checksum sqlx records for a migration text: SHA-384 of its
+/// bytes.
+fn migration_checksum(sql: &str) -> Vec<u8> {
+    Sha384::digest(sql.as_bytes()).to_vec()
+}
 
 /// Runs every pending migration, repairing a folded-0001 database first
 /// so sqlx's checksum validation sees the frozen ledger.
@@ -65,7 +108,16 @@ pub async fn run_with(pool: &SqlitePool, migrator: &Migrator) -> anyhow::Result<
     // generous busy timeout lets a concurrent starter wait for the
     // lock below, and the repair swaps table definitions, which is
     // done with foreign-key enforcement off (the two rebuilt tables
-    // are neither parents nor children of any foreign key).
+    // are neither parents nor children of any foreign key). The
+    // previous values are restored afterwards: the connection returns
+    // to the pool, and leaving migration-only settings behind would
+    // change how later work on it behaves (#59).
+    let prior_busy_timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+        .fetch_one(&mut *connection)
+        .await?;
+    let prior_foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&mut *connection)
+        .await?;
     sqlx::query("PRAGMA busy_timeout = 30000")
         .execute(&mut *connection)
         .await?;
@@ -73,10 +125,20 @@ pub async fn run_with(pool: &SqlitePool, migrator: &Migrator) -> anyhow::Result<
         .execute(&mut *connection)
         .await?;
     let result = run_serialized(&mut connection, migrator).await;
-    sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(&mut *connection)
-        .await
-        .ok();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA busy_timeout = {prior_busy_timeout}"
+    )))
+    .execute(&mut *connection)
+    .await
+    .ok();
+    sqlx::query(if prior_foreign_keys == 1 {
+        "PRAGMA foreign_keys = ON"
+    } else {
+        "PRAGMA foreign_keys = OFF"
+    })
+    .execute(&mut *connection)
+    .await
+    .ok();
     result
 }
 
@@ -175,11 +237,73 @@ async fn repair_folded_initial_schema(
     if checksum == initial.checksum.to_vec() {
         return Ok(());
     }
+    // Only the folded variants that actually shipped may be repaired.
+    // Anything else — a hand-edited schema, an unshipped development
+    // build, corruption — is refused without changing the database:
+    // guessing at an unknown schema could drop data the canonical
+    // schema does not know (#59).
+    let Some(variant) = KNOWN_FOLDED_VARIANTS
+        .iter()
+        .find(|variant| migration_checksum(variant.sql) == checksum)
+    else {
+        anyhow::bail!(
+            "version 1 was applied from an unknown variant of the initial schema; \
+             automatic repair covers only the known development variants, so startup \
+             stops without changing the database — restore the database from a backup, \
+             or inspect it with the attendance-maintenance command"
+        );
+    };
+    validate_folded_variant_schema(tx, variant).await?;
     tracing::warn!(
+        variant = variant.label,
         "version 1 was applied from a modified initial schema; rebuilding the affected tables and aligning the migration ledger (#48)"
     );
     let canonical = canonical_schema(migrator).await?;
     repair_in_transaction(tx, migrator, &canonical).await
+}
+
+/// Checks that the two repaired tables in the database match the
+/// known variant's definitions exactly — stored table SQL and index
+/// SQL alike. The checksum alone proves which file was applied, not
+/// that the schema stayed untouched afterwards, and the rebuild must
+/// not meet a schema it does not expect (#59).
+async fn validate_folded_variant_schema(
+    tx: &mut Transaction<'_, Sqlite>,
+    variant: &FoldedVariant,
+) -> anyhow::Result<()> {
+    let mut memory = SqliteConnection::connect("sqlite::memory:")
+        .await
+        .context("failed to open the scratch schema database")?;
+    sqlx::raw_sql(variant.sql)
+        .execute(&mut memory)
+        .await
+        .context("failed to build the known variant schema")?;
+    let expected = schema_objects(&mut memory).await?;
+    memory.close().await.ok();
+    let actual = schema_objects(tx).await?;
+    anyhow::ensure!(
+        actual == expected,
+        "the schema of the repaired tables does not match the known variant ({}); \
+         automatic repair stops without changing the database — restore the database \
+         from a backup, or inspect it with the attendance-maintenance command",
+        variant.label
+    );
+    Ok(())
+}
+
+/// The stored definitions of the repaired tables and their indexes,
+/// in a stable order, for exact comparison.
+async fn schema_objects(
+    connection: &mut SqliteConnection,
+) -> anyhow::Result<Vec<(String, String, String, String)>> {
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master \
+         WHERE sql IS NOT NULL AND tbl_name IN ('attendance_user_profiles', 'attendance_panels') \
+         ORDER BY type, name",
+    )
+    .fetch_all(connection)
+    .await?;
+    Ok(rows)
 }
 
 async fn repair_in_transaction(
@@ -191,6 +315,7 @@ async fn repair_in_transaction(
         .begin()
         .await
         .context("failed to start the schema repair transaction")?;
+    let counts_before = repaired_row_counts(&mut tx).await?;
     for table in REPAIRED_TABLES {
         rebuild_table(&mut tx, canonical, table).await?;
     }
@@ -227,10 +352,50 @@ async fn repair_in_transaction(
             .await?;
         }
     }
+    // The repair must provably keep the data: the same row counts as
+    // before the rebuild, a clean integrity check, and no foreign-key
+    // violations. Any failure propagates, and the surrounding startup
+    // transaction rolls the whole repair back (#59).
+    let counts_after = repaired_row_counts(&mut tx).await?;
+    anyhow::ensure!(
+        counts_after == counts_before,
+        "row counts changed during the schema repair ({counts_before:?} before, \
+         {counts_after:?} after); rolling the repair back"
+    );
+    let integrity_failures: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_integrity_check() WHERE integrity_check <> 'ok'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    anyhow::ensure!(
+        integrity_failures == 0,
+        "integrity check failed after the schema repair; rolling the repair back"
+    );
+    let foreign_key_violations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_check()")
+            .fetch_one(&mut *tx)
+            .await?;
+    anyhow::ensure!(
+        foreign_key_violations == 0,
+        "foreign key check failed after the schema repair; rolling the repair back"
+    );
     tx.commit()
         .await
         .context("failed to commit the schema repair")?;
     Ok(())
+}
+
+/// Row counts of the repaired tables, in [`REPAIRED_TABLES`] order.
+async fn repaired_row_counts(tx: &mut SqliteConnection) -> anyhow::Result<Vec<(String, i64)>> {
+    let mut counts = Vec::new();
+    for table in REPAIRED_TABLES {
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&mut *tx)
+                .await?;
+        counts.push((table.to_string(), count));
+    }
+    Ok(counts)
 }
 
 struct CanonicalObject {
@@ -332,6 +497,17 @@ async fn rebuild_table(
         .await?;
     let old_columns = column_names(tx, &staging).await?;
     let new_columns = column_names(tx, table).await?;
+    // Every column of the old table must have a place in the new one.
+    // Copying only the shared columns would silently discard the rest
+    // (#59); the schema validation should already have ruled this
+    // out, and this check keeps the rebuild itself honest.
+    for column in &old_columns {
+        anyhow::ensure!(
+            new_columns.contains(column),
+            "column {column} of table {table} has no counterpart in the canonical \
+             definition; stopping instead of dropping its data"
+        );
+    }
     let shared: Vec<&str> = new_columns
         .iter()
         .map(String::as_str)
