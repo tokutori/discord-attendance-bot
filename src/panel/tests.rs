@@ -469,6 +469,78 @@ async fn management_updates_existing_and_recreates_only_missing_message() {
 }
 
 #[tokio::test]
+async fn recovery_reenables_the_registered_panel() {
+    use super::manage::{Recovery, recover_registered_panel};
+    let pool = memory().await;
+    let mut http = FakeTransport::default();
+    let outcome = recover_registered_panel(&pool, 1, 4, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Recovery::Reenabled(source()));
+    assert_eq!(http.calls, ["update:3:true"]);
+}
+
+#[tokio::test]
+async fn recovery_recreates_a_missing_panel_message() {
+    use super::manage::{Recovery, TransportError, recover_registered_panel};
+    let pool = memory().await;
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::MissingMessage));
+    let outcome = recover_registered_panel(&pool, 1, 4, &mut http)
+        .await
+        .unwrap();
+    let expected = Location {
+        message_id: 1000,
+        ..source()
+    };
+    assert_eq!(outcome, Recovery::Recreated(expected));
+    assert_eq!(
+        http.calls,
+        ["update:3:true", "create_disabled:2", "update:1000:true"]
+    );
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn recovery_reports_a_recreated_panel_that_stays_disabled() {
+    use super::manage::{Recovery, TransportError, recover_registered_panel};
+    let pool = memory().await;
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::MissingMessage));
+    http.updates.push_back(Err(TransportError::Failed));
+    let outcome = recover_registered_panel(&pool, 1, 4, &mut http)
+        .await
+        .unwrap();
+    let expected = Location {
+        message_id: 1000,
+        ..source()
+    };
+    assert_eq!(outcome, Recovery::StillDisabled(expected));
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn recovery_skips_a_panel_owned_by_another_application() {
+    use super::manage::{Recovery, recover_registered_panel};
+    let pool = memory().await;
+    register(
+        &pool,
+        Location {
+            application_id: 99,
+            ..source()
+        },
+    )
+    .await
+    .unwrap();
+    let mut http = FakeTransport::default();
+    let outcome = recover_registered_panel(&pool, 1, 4, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Recovery::SkippedForeignPanel);
+    assert!(http.calls.is_empty());
+}
+
+#[tokio::test]
 async fn failed_registration_cleans_disabled_orphan_and_preserves_old_panel() {
     let pool = memory().await;
     sqlx::query("CREATE TRIGGER dummy_failure BEFORE INSERT ON attendance_panels BEGIN SELECT RAISE(ABORT,'dummy'); END").execute(&pool).await.unwrap();
@@ -540,6 +612,7 @@ async fn discord_envelope_rejects_wrong_sources_and_component_types() {
         guild_id: 1,
         application_id: 4,
         panel_management: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        panel_state: std::sync::Arc::new(crate::panel::PanelState::new()),
     };
     let decode = |value| {
         serde_json::from_value::<poise::serenity_prelude::ComponentInteraction>(value).unwrap()
@@ -907,7 +980,7 @@ async fn cleanup_history_failure_aborts_without_deleting_or_advancing_the_waterm
 }
 
 #[tokio::test]
-async fn cleanup_pinned_bot_message_blocks_the_watermark_until_unpinned() {
+async fn cleanup_pinned_bot_message_is_tracked_until_unpinned() {
     use super::manage::{MessageSummary, cleanup_old_bot_messages};
     let pool = memory().await;
     let cutoff = 1_800_000_000;
@@ -920,24 +993,33 @@ async fn cleanup_pinned_bot_message_blocks_the_watermark_until_unpinned() {
         }],
         ..Default::default()
     };
-    // Pinned: kept, and the watermark must not advance past it (#43).
+    // Pinned: kept, but tracked by ID while the watermark advances
+    // past it, so later cleanups do not rescan the whole history
+    // (#43, #63).
     let first = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
         .await
         .unwrap();
     assert_eq!(first.deleted, 0);
+    assert_eq!(first.blocked, 1);
     assert_eq!(
         super::store::cleanup_watermark(&pool, 1).await.unwrap(),
-        None
+        Some(boundary)
     );
-    // Unpinned later: the next cleanup still scans it and deletes it.
+    assert_eq!(
+        super::store::cleanup_blocked_ids(&pool, 1).await.unwrap(),
+        vec![boundary - 1]
+    );
+    // Unpinned later: the next cleanup rechecks the tracked ID and
+    // deletes the message even though it is below the watermark.
     http.history[0].pinned = false;
     let second = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
         .await
         .unwrap();
     assert_eq!(second.deleted, 1);
+    assert_eq!(second.blocked, 0);
     assert_eq!(
-        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
-        Some(boundary)
+        super::store::cleanup_blocked_ids(&pool, 1).await.unwrap(),
+        Vec::<i64>::new()
     );
 }
 
@@ -969,22 +1051,29 @@ async fn cleanup_retries_a_replaced_panel_whose_old_message_was_only_disabled() 
         .unwrap();
     assert!(first.panel_replaced);
     assert_eq!(first.failed, 1);
+    // The surviving old message is tracked by ID; the watermark still
+    // advances (#63).
     assert_eq!(
         super::store::cleanup_watermark(&pool, 1).await.unwrap(),
-        None
+        Some(boundary)
     );
-    // The next cleanup rescans the range and retries the old message as
-    // an ordinary target. (The new panel's real message ID postdates the
-    // cutoff, so it is not part of the scanned history.)
+    assert_eq!(
+        super::store::cleanup_blocked_ids(&pool, 1).await.unwrap(),
+        vec![boundary - 10]
+    );
+    // The next cleanup rechecks the tracked ID and deletes the old
+    // message. (The new panel's real message ID postdates the cutoff,
+    // so it is not part of the scanned history.)
     http.history = vec![old_message];
     let second = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
         .await
         .unwrap();
     assert_eq!(second.deleted, 1);
     assert_eq!(second.failed, 0);
+    assert_eq!(second.blocked, 0);
     assert_eq!(
-        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
-        Some(boundary)
+        super::store::cleanup_blocked_ids(&pool, 1).await.unwrap(),
+        Vec::<i64>::new()
     );
 }
 
@@ -1018,8 +1107,8 @@ async fn cleanup_retries_a_replaced_panel_when_disabling_the_old_message_also_fa
     assert!(cleanup.panel_replaced);
     assert_eq!(cleanup.failed, 1);
     assert_eq!(
-        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
-        None
+        super::store::cleanup_blocked_ids(&pool, 1).await.unwrap(),
+        vec![boundary - 10]
     );
 }
 
@@ -1038,6 +1127,71 @@ async fn moving_the_panel_to_another_channel_clears_the_cleanup_watermark() {
     assert_eq!(
         super::store::cleanup_watermark(&pool, 1).await.unwrap(),
         None
+    );
+}
+
+#[tokio::test]
+async fn moving_the_panel_to_another_channel_clears_the_watermark_even_when_activation_fails() {
+    use super::manage::{TransportError, install};
+    let pool = memory().await;
+    super::store::set_cleanup_watermark(&pool, 1, 123_456)
+        .await
+        .unwrap();
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::Failed));
+    // Activation fails, so the registration rolls back to the old panel.
+    let failed = install(&pool, 1, 9, 4, &mut http).await;
+    assert!(failed.is_err());
+    assert_eq!(location(&pool, 1).await.unwrap(), Some(source()));
+    // The old channel's watermark is already cleared: it was cleared at
+    // registration, before activation, so a stop in between cannot leave
+    // it behind (#43).
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn cleanup_scans_the_full_history_after_a_failed_channel_move() {
+    use super::manage::{MessageSummary, TransportError, cleanup_old_bot_messages, install};
+    let pool = memory().await;
+    super::store::set_cleanup_watermark(&pool, 1, 123_456)
+        .await
+        .unwrap();
+    let mut http = FakeTransport::default();
+    http.updates.push_back(Err(TransportError::Failed));
+    assert!(install(&pool, 1, 9, 4, &mut http).await.is_err());
+    // Retry succeeds and moves the panel to the new channel.
+    install(&pool, 1, 9, 4, &mut http).await.unwrap();
+    assert_eq!(
+        location(&pool, 1).await.unwrap(),
+        Some(Location {
+            channel_id: 9,
+            message_id: 1000,
+            ..source()
+        })
+    );
+    // An old bot message in the new channel, below the previous
+    // watermark. It is only found when the next cleanup scans the full
+    // history instead of stopping at the old channel's boundary.
+    let cutoff = 1_800_000_000;
+    let boundary = super::manage::snowflake_before(cutoff).unwrap();
+    let mut http = FakeTransport {
+        history: vec![MessageSummary {
+            id: 100_000,
+            author_id: 4,
+            pinned: false,
+        }],
+        ..Default::default()
+    };
+    let cleanup = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
+        .await
+        .unwrap();
+    assert_eq!(cleanup.deleted, 1);
+    assert_eq!(
+        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
+        Some(boundary)
     );
 }
 
@@ -1141,7 +1295,7 @@ async fn cleanup_watermark_bounds_the_next_scan_to_new_history() {
 }
 
 #[tokio::test]
-async fn cleanup_watermark_does_not_advance_when_a_deletion_fails() {
+async fn cleanup_failed_deletion_is_tracked_and_retried_by_id() {
     use super::manage::{MessageSummary, TransportError, cleanup_old_bot_messages};
     let pool = memory().await;
     let cutoff = 1_800_000_000;
@@ -1159,18 +1313,24 @@ async fn cleanup_watermark_does_not_advance_when_a_deletion_fails() {
         .await
         .unwrap();
     assert_eq!(first.failed, 1);
+    // The failed message is tracked by ID and the watermark advances
+    // (#63).
     assert_eq!(
         super::store::cleanup_watermark(&pool, 1).await.unwrap(),
-        None
+        Some(boundary)
     );
-    // The next run rescans the same range and deletes the message.
+    assert_eq!(
+        super::store::cleanup_blocked_ids(&pool, 1).await.unwrap(),
+        vec![boundary - 1]
+    );
+    // The next run rechecks the tracked ID and deletes the message.
     let second = cleanup_old_bot_messages(&pool, 1, 4, cutoff, &mut http)
         .await
         .unwrap();
     assert_eq!(second.deleted, 1);
     assert_eq!(
-        super::store::cleanup_watermark(&pool, 1).await.unwrap(),
-        Some(boundary)
+        super::store::cleanup_blocked_ids(&pool, 1).await.unwrap(),
+        Vec::<i64>::new()
     );
 }
 
@@ -1205,6 +1365,44 @@ async fn cleanup_replaces_an_old_panel_and_keeps_a_working_one() {
             .iter()
             .any(|call| call == &format!("delete:{}", boundary - 10))
     );
+}
+
+#[test]
+fn panel_state_cache_expires_after_its_ttl() {
+    let state = super::PanelState::with_durations(
+        std::time::Duration::from_millis(30),
+        std::time::Duration::from_secs(60),
+    );
+    assert_eq!(state.cached_location(), None);
+    state.remember_location(source());
+    assert_eq!(state.cached_location(), Some(source()));
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    assert_eq!(state.cached_location(), None);
+}
+
+#[test]
+fn panel_state_coalesces_relocations_during_the_cooldown() {
+    let state = super::PanelState::with_durations(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(40),
+    );
+    let trigger = |message_id| super::RelocationTrigger {
+        guild_id: Some(1),
+        channel_id: 2,
+        message_id,
+        author_id: 9,
+    };
+    assert!(state.begin_relocation());
+    assert!(!state.begin_relocation());
+    state.defer_relocation(trigger(10));
+    state.defer_relocation(trigger(12));
+    // Older than the kept trigger: covered by the same move.
+    state.defer_relocation(trigger(11));
+    // Still cooling down: nothing is due yet.
+    assert_eq!(state.take_due_relocation(), None);
+    std::thread::sleep(std::time::Duration::from_millis(55));
+    assert_eq!(state.take_due_relocation(), Some(trigger(12)));
+    assert_eq!(state.take_due_relocation(), None);
 }
 
 struct FakeResponse {

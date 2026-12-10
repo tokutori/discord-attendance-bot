@@ -69,16 +69,27 @@ async fn validate_schema(pool: &SqlitePool) -> anyhow::Result<()> {
             .fetch_all(pool)
             .await
             .context("attendance DB has not been migrated by core")?;
+    // Forward-compatible ledger check (#55): the recorded versions
+    // must be contiguous from 1, all successful, and include the
+    // versions this reader's contract depends on (1 and 2). Migrations
+    // added later are additive by policy, so a newer core may record
+    // versions past 2 without breaking this reader; the contract
+    // probes below still verify the columns actually read.
+    let contiguous_and_successful = versions
+        .iter()
+        .enumerate()
+        .all(|(index, (version, success))| *version == index as i64 + 1 && *success);
     ensure!(
-        versions == [(1, true)],
-        "unsupported attendance schema; core and view must use the current initial schema"
+        versions.len() >= 2 && contiguous_and_successful,
+        "unsupported attendance schema; core and view must use the current migration chain"
     );
     // Check the actual read contract as well as the migration ledger.
     sqlx::query("SELECT id, guild_id, user_id, display_name, started_at, ended_at, open_since, note, created_at, updated_at, deleted_at FROM attendance_sessions LIMIT 0").fetch_all(pool).await?;
     sqlx::query("SELECT guild_id, user_id, generation, school_year, department_course, real_name, role, name_reading, updated_at FROM attendance_user_profiles LIMIT 0").fetch_all(pool).await?;
     sqlx::query("SELECT id, session_id, guild_id, user_id, automatic_ended_at, applied_at, corrected_at, notified_at FROM attendance_auto_end_events LIMIT 0").fetch_all(pool).await?;
-    // Prototypes consolidate the initial migration; an older schema with the
-    // same ledger version is not accepted. No panel records are fetched here.
+    // The ledger alone does not prove the columns exist (a folded 0001
+    // variant once produced the same version row), so the read contract
+    // is probed directly. No panel records are fetched here.
     sqlx::query(
         "SELECT guild_id, channel_id, message_id, application_id FROM attendance_panels LIMIT 0",
     )
