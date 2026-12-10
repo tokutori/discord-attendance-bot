@@ -133,7 +133,7 @@ async fn ledger_with_a_future_version_is_accepted() {
     sqlx::query(
         "INSERT INTO _sqlx_migrations \
          (version, description, installed_on, success, checksum, execution_time) \
-         VALUES (3, 'future', CURRENT_TIMESTAMP, TRUE, X'00', 0)",
+         VALUES (4, 'future', CURRENT_TIMESTAMP, TRUE, X'00', 0)",
     )
     .execute(&writer)
     .await
@@ -155,7 +155,7 @@ async fn ledger_with_a_gap_is_rejected() {
     sqlx::query(
         "INSERT INTO _sqlx_migrations \
          (version, description, installed_on, success, checksum, execution_time) \
-         VALUES (3, 'future', CURRENT_TIMESTAMP, TRUE, X'00', 0)",
+         VALUES (4, 'future', CURRENT_TIMESTAMP, TRUE, X'00', 0)",
     )
     .execute(&writer)
     .await

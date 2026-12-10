@@ -24,6 +24,9 @@ pub struct Data {
     /// Serializes panel installation, relocation and cleanup. Shared with
     /// the housekeeping task, which runs outside the framework.
     pub panel_management: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Cached panel location and relocation coalescing, shared with
+    /// the startup recovery and the relocation worker.
+    pub panel_state: std::sync::Arc<panel::PanelState>,
 }
 
 pub type Error = anyhow::Error;
