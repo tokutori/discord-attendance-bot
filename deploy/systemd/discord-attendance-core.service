@@ -1,0 +1,48 @@
+# Recording side (Core) of the Discord attendance bot.
+#
+# Template: adjust the paths and the user/group to the local
+# installation, place this file in /etc/systemd/system/, then run
+#   systemctl daemon-reload
+#   systemctl enable --now discord-attendance-core.service
+# See docs/deployment.md for the full procedure.
+#
+# Start the recording side first: it owns schema migration. Start the
+# view side (discord-attendance-view.service) only after this service
+# has finished migrating the database.
+
+[Unit]
+Description=Discord attendance bot (recording core)
+Documentation=file:///opt/discord-attendance-bot/docs/deployment.md
+After=network-online.target
+Wants=network-online.target
+# Give up restarting after repeated immediate failures instead of
+# crash-looping forever; an operator then inspects the journal.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=attendance
+Group=attendance
+# Secrets (bot token, ...) live only in this file, mode 0600, owned
+# by root. Never put them in the unit itself.
+EnvironmentFile=/etc/discord-attendance-bot/core.env
+WorkingDirectory=/var/lib/discord-attendance-bot
+ExecStart=/opt/discord-attendance-bot/bin/discord-attendance-bot
+# Serenity shuts down on SIGTERM; allow time for in-flight writes to
+# finish before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# Hardening. The core needs write access to its data directory only
+# (SQLite database plus its -wal/-shm files).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/discord-attendance-bot
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,46 @@
+# Read-only side (View) of the Discord attendance bot.
+#
+# Template: see discord-attendance-core.service and
+# docs/deployment.md for installation.
+#
+# Ordering notes:
+# - After= the core service, so on boot the view starts after the
+#   core has begun (the core performs schema migration first; the
+#   view refuses to open an unmigrated database and is restarted by
+#   systemd if it raced the migration).
+# - There is deliberately no Requires=/Wants= on the core and none
+#   from the core to this unit: stopping or crashing the view must
+#   never affect recording, and vice versa.
+
+[Unit]
+Description=Discord attendance bot (read-only view)
+After=network-online.target discord-attendance-core.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# A separate user from the core. The view opens the database
+# read-only, but a WAL reader still needs write access to the shared
+# -shm/-wal files, so this user belongs to the data directory's group
+# and the directory is group-writable (mode 2770). It never needs
+# write access to the database file itself beyond SQLite's locking.
+User=attendance-view
+Group=attendance
+EnvironmentFile=/etc/discord-attendance-bot/view.env
+WorkingDirectory=/var/lib/discord-attendance-bot
+ExecStart=/opt/discord-attendance-bot/bin/attendance-view
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/discord-attendance-bot
+
+[Install]
+WantedBy=multi-user.target
