@@ -127,6 +127,14 @@ async fn main() -> anyhow::Result<()> {
                 }
                 let panel_management =
                     std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                discord_attendance_bot::panel::recover_at_startup(
+                    ctx,
+                    &database,
+                    guild_id,
+                    ready.user.id.get(),
+                    &panel_management,
+                )
+                .await;
                 discord_attendance_bot::panel::housekeeping::spawn_housekeeping(
                     ctx.clone(),
                     database.clone(),
