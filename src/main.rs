@@ -39,6 +39,13 @@ async fn main() -> anyhow::Result<()> {
         .synchronous(synchronous)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
+    // One recording process per database file: a second process would
+    // run the schedulers and the panel housekeeping twice. The lock is
+    // held until this process ends; the read-only view never takes it.
+    let _instance_lock = discord_attendance_bot::instance_lock::acquire(options.get_filename())?;
+    if let Some(lock) = &_instance_lock {
+        info!(lock = %lock.path().display(), "acquired the recording instance lock");
+    }
     // A live process is not enough: the pool may reap every physical connection.
     // Keep a separate autocommit connection open until the client stops so that
     // readonly view mounts can restart even after a long period without commands.
@@ -55,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let sqlite_version = database::validate_runtime_sqlite(&database).await?;
     info!(%sqlite_version, "validated SQLite runtime version");
-    sqlx::migrate!("./migrations").run(&database).await?;
+    discord_attendance_bot::migrations::run(&database).await?;
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
@@ -120,6 +127,17 @@ async fn main() -> anyhow::Result<()> {
                 }
                 let panel_management =
                     std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                let panel_state =
+                    std::sync::Arc::new(discord_attendance_bot::panel::PanelState::new());
+                discord_attendance_bot::panel::recover_at_startup(
+                    ctx,
+                    &database,
+                    guild_id,
+                    ready.user.id.get(),
+                    &panel_management,
+                    &panel_state,
+                )
+                .await;
                 discord_attendance_bot::panel::housekeeping::spawn_housekeeping(
                     ctx.clone(),
                     database.clone(),
@@ -127,9 +145,18 @@ async fn main() -> anyhow::Result<()> {
                     ready.user.id.get(),
                     panel_management.clone(),
                 );
+                discord_attendance_bot::panel::spawn_relocation_worker(
+                    ctx.clone(),
+                    database.clone(),
+                    guild_id,
+                    ready.user.id.get(),
+                    panel_management.clone(),
+                    panel_state.clone(),
+                );
                 Ok(Data {
                     database, guild_id, application_id: ready.user.id.get(),
                     panel_management,
+                    panel_state,
                 })
             })
         })
