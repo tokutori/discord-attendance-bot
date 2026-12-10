@@ -1,0 +1,15 @@
+# Daily backup of the attendance database. Enable with
+#   systemctl enable --now discord-attendance-backup.timer
+
+[Unit]
+Description=Daily backup of the Discord attendance bot database
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=600
+# Run a missed backup after boot (e.g. the machine was off at 03:30).
+Persistent=true
+Unit=discord-attendance-backup.service
+
+[Install]
+WantedBy=timers.target

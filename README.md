@@ -114,6 +114,8 @@ docker compose logs -f bot
 
 DBとバックアップはDocker named volumeへ保存されます。コンテナを削除しても、volumeを明示的に削除しない限りデータは残ります。`docker compose down -v`はDBとバックアップvolumeを削除するため、通常運用では実行しないでください。
 
+systemd で常駐運用する場合は、unit テンプレート（`deploy/systemd/`）と手順書（`docs/deployment.md`）を利用できます。
+
 ## ソースから起動する
 
 ```powershell
