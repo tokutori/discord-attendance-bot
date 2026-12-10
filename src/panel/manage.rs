@@ -125,6 +125,10 @@ pub struct Managed {
 /// recreates its message; an administrator can still run
 /// `/attendance panel` in the same channel to repair it manually
 /// through this function.
+///
+/// When the panel moves to another channel, the cleanup watermark is
+/// cleared at registration, before activation, so a stop mid-switch cannot
+/// leave the previous channel's watermark behind (#43).
 pub async fn install(
     pool: &SqlitePool,
     guild_id: i64,
@@ -162,13 +166,18 @@ pub async fn install(
         return Err(error.into());
     }
     let previous = old.filter(|p| *p != location && p.application_id == application_id);
+    if previous.is_some_and(|old| old.channel_id != channel_id) {
+        // The watermark describes the previous channel's history; the new
+        // channel needs one full scan first (#43). Clear it at registration,
+        // before activation: a stop between activation and the clear would
+        // otherwise leave the old channel's watermark behind and let the
+        // next cleanup skip the new channel's old bot messages. If
+        // activation then fails and the registration rolls back, the next
+        // cleanup simply does one full scan of the old channel.
+        store::clear_cleanup_watermark(pool, guild_id).await?;
+    }
     match transport.update(location, true).await {
         Ok(()) => {
-            if previous.is_some_and(|old| old.channel_id != channel_id) {
-                // The watermark describes the previous channel's history;
-                // the new channel needs one full scan first (#43).
-                store::clear_cleanup_watermark(pool, guild_id).await?;
-            }
             let old_disabled = match previous {
                 Some(old) => transport.update(old, false).await.is_ok(),
                 None => true,
