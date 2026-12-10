@@ -83,6 +83,33 @@ pub async fn export(
     }
     let year_month = time::parse_year_month(month.trim())?;
     let (guild_id, user_id) = ids(ctx)?;
+    // Concurrency limits (#69): at most MAX_CONCURRENT_EXPORTS exports
+    // process-wide and one per user. Rejection is immediate (never
+    // queued) so the interaction cannot expire while waiting; the
+    // permit is held until this command returns, on every path.
+    let _export_permit = match ctx.data().export_control.try_acquire(user_id) {
+        Ok(permit) => permit,
+        Err(reject) => {
+            let description = match reject {
+                crate::export_control::Reject::AlreadyRunningForUser => {
+                    "自分の帳票エクスポートが既に実行中である。完了してから再実行してほしい。"
+                }
+                crate::export_control::Reject::CapacityReached => {
+                    "他の帳票エクスポートが実行中のため、同時実行数の上限に達している。しばらく待ってから再実行してほしい。"
+                }
+            };
+            ctx.send(
+                CreateReply::default()
+                    .embed(presentation::error_embed(
+                        "エクスポートは実行されなかった",
+                        description,
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     let now = Utc::now();
     let (range_start, range_end) = time::month_bounds(year_month)?;
     // One snapshot for the whole report: sessions and profiles are
