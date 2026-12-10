@@ -179,3 +179,58 @@ async fn initial_schema_requires_panel_tables_and_successful_ledger() {
         writer.close().await;
     }
 }
+
+#[tokio::test]
+async fn export_snapshot_never_mixes_generations() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dummy.db");
+    let writer = fixture(&path).await;
+    // One profile and one session whose payload fields carry the same
+    // generation marker. The writer advances both in a single
+    // transaction per generation, mimicking the recording process.
+    sqlx::query("INSERT INTO attendance_user_profiles (guild_id, user_id, real_name, created_at, updated_at) VALUES (1, 2, 'gen-0', 0, 0)").execute(&writer).await.unwrap();
+    sqlx::query("INSERT INTO attendance_sessions (guild_id, user_id, display_name, started_at, ended_at, note, created_at, updated_at) VALUES (1, 2, 'dummy', 100, 200, 'gen-0', 0, 0)").execute(&writer).await.unwrap();
+    let reader = ReadDatabase::open_file(&path).await.unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let writer_task = {
+        let writer = writer.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut generation = 0_u32;
+            while !stop.load(Ordering::Relaxed) {
+                generation += 1;
+                let marker = format!("gen-{generation}");
+                let mut tx = writer.begin().await.unwrap();
+                sqlx::query(
+                    "UPDATE attendance_user_profiles SET real_name = ? WHERE guild_id = 1 AND user_id = 2",
+                )
+                .bind(&marker)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "UPDATE attendance_sessions SET note = ? WHERE guild_id = 1 AND user_id = 2",
+                )
+                .bind(&marker)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
+        })
+    };
+    for _ in 0..50 {
+        let data = export_snapshot(&reader, 1, 0, 1000).await.unwrap();
+        assert_eq!(data.profiles.len(), 1);
+        assert_eq!(data.sessions.len(), 1);
+        assert_eq!(
+            data.profiles[0].real_name, data.sessions[0].note,
+            "snapshot mixed generations: profile and session came from different points in time"
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer_task.await.unwrap();
+    reader.pool.close().await;
+    writer.close().await;
+}

@@ -78,7 +78,7 @@ pub async fn overlapping_completed(
 }
 
 pub async fn overlapping_for_export(
-    pool: &SqlitePool,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
     guild_id: i64,
     range_start: i64,
     range_end: i64,
@@ -92,7 +92,7 @@ pub async fn overlapping_for_export(
     .bind(guild_id)
     .bind(range_end)
     .bind(range_start)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
 }
 
@@ -113,7 +113,7 @@ pub async fn get_user_profile(
 }
 
 pub async fn user_profiles_for_export(
-    pool: &SqlitePool,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
     guild_id: i64,
 ) -> Result<Vec<UserProfile>, sqlx::Error> {
     sqlx::query_as(
@@ -123,7 +123,7 @@ pub async fn user_profiles_for_export(
          ORDER BY generation, real_name, user_id",
     )
     .bind(guild_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
 }
 

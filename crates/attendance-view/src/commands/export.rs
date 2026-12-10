@@ -85,10 +85,11 @@ pub async fn export(
     let (guild_id, user_id) = ids(ctx)?;
     let now = Utc::now();
     let (range_start, range_end) = time::month_bounds(year_month)?;
-    let sessions =
-        repository::overlapping_for_export(&ctx.data().database, guild_id, range_start, range_end)
-            .await?;
-    let profiles = repository::user_profiles_for_export(&ctx.data().database, guild_id).await?;
+    // One snapshot for the whole report: sessions and profiles are
+    // read in a single transaction (#67), so the CSV, PDF and Excel
+    // files are all built from the same dataset.
+    let repository::ExportData { sessions, profiles } =
+        repository::export_snapshot(&ctx.data().database, guild_id, range_start, range_end).await?;
     let export = Arc::new(attendance_export::build_monthly_export(
         year_month, &sessions, &profiles, now,
     )?);
