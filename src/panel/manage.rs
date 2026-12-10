@@ -120,10 +120,11 @@ pub struct Managed {
 /// may still point at it — and the database error is returned instead of
 /// being mistaken for a successful recovery.
 ///
-/// Recovery after a process stops mid-switch is manual: startup does not
-/// re-run installation. An administrator runs `/attendance panel` in the
-/// same channel, which re-enables the registered panel through this
-/// function, or recreates it when Discord reports the message as missing.
+/// If a process stops mid-switch, startup recovery
+/// ([`recover_registered_panel`]) re-enables the registered panel or
+/// recreates its message; an administrator can still run
+/// `/attendance panel` in the same channel to repair it manually
+/// through this function.
 pub async fn install(
     pool: &SqlitePool,
     guild_id: i64,
@@ -212,6 +213,67 @@ pub async fn install(
     }
 }
 
+/// The outcome of the startup recovery of a registered panel.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// No panel is registered for the guild.
+    NoPanel,
+    /// The registered panel message was re-enabled.
+    Reenabled(Location),
+    /// The registered message was gone; a replacement was created,
+    /// registered, and enabled in the same channel.
+    Recreated(Location),
+    /// A replacement message was created and registered, but enabling
+    /// it failed. It stays registered but disabled; recording through
+    /// `/join` and `/exit` is unaffected, and a later recovery or
+    /// `/attendance panel` retry can enable it.
+    StillDisabled(Location),
+    /// The registered panel belongs to a different application (the
+    /// bot was replaced); it is left untouched.
+    SkippedForeignPanel,
+}
+
+/// Verifies the registered panel at startup and repairs the states a
+/// process stop mid-switch can leave behind (#63): a panel that was
+/// registered but never enabled is enabled, and a registered message
+/// that no longer exists is recreated in its channel. Callers log the
+/// outcome and continue startup even when recovery fails, so a broken
+/// panel never takes recording down with it.
+pub async fn recover_registered_panel(
+    pool: &SqlitePool,
+    guild_id: i64,
+    application_id: i64,
+    transport: &mut impl Transport,
+) -> Result<Recovery, ManagementError> {
+    let Some(location) = store::location(pool, guild_id).await? else {
+        return Ok(Recovery::NoPanel);
+    };
+    if location.application_id != application_id {
+        return Ok(Recovery::SkippedForeignPanel);
+    }
+    match transport.update(location, true).await {
+        Ok(()) => Ok(Recovery::Reenabled(location)),
+        Err(TransportError::MissingMessage) => {
+            let message_id = transport.create_disabled(location.channel_id).await?;
+            let recreated = Location {
+                message_id,
+                ..location
+            };
+            if let Err(error) = store::register(pool, recreated).await {
+                // An orphan remains disabled and unregistered even if
+                // cleanup also fails.
+                let _ = transport.delete(recreated).await;
+                return Err(error.into());
+            }
+            match transport.update(recreated, true).await {
+                Ok(()) => Ok(Recovery::Recreated(recreated)),
+                Err(_) => Ok(Recovery::StillDisabled(recreated)),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Moves the registered panel to the bottom of its own channel: a new panel
 /// message is posted, registered and enabled, then the old message is
 /// deleted. Registration's commit is the cutoff, so clicks on the old
@@ -282,6 +344,11 @@ pub struct Cleanup {
     /// (and excluded from deletion) in that case, so recording keeps
     /// working and the next cleanup retries the replacement.
     pub panel_replace_failed: bool,
+    /// Messages still tracked as blocked after this run (pinned, or
+    /// deletion failed). They are stored by ID and rechecked
+    /// individually by the next cleanup; the watermark advances past
+    /// them instead of stalling on them.
+    pub blocked: usize,
 }
 
 /// Deletes this application's messages in the panel channel that were
@@ -305,23 +372,47 @@ pub async fn cleanup_old_bot_messages(
         return Ok(cleanup);
     };
     // The stored watermark is the boundary a previous cleanup fully
-    // scanned: messages below it are known to hold no remaining targets,
-    // so a normal run only scans the newest day of history (#43). The
-    // watermark advances only after a complete scan with no failed
-    // deletion, so an interrupted or partially failed run rescans the
-    // same range next time and no target is permanently skipped. A scan
-    // error aborts the run before anything is deleted, so an unprocessed
-    // range is never skipped either.
+    // scanned: messages below it are known to hold no remaining targets
+    // except the blocked ones rechecked above, so a normal run only
+    // scans the newest day of history (#43). A scan error aborts the
+    // run before anything is deleted, so an unprocessed range is never
+    // skipped either.
+    // Messages an earlier run could not finish with are rechecked one
+    // by one before the scan. They are tracked by ID precisely so the
+    // watermark below can advance past them: a pinned or undeletable
+    // message must not stall the watermark and force every later run
+    // to rescan the whole history (#43, #63).
+    let mut blocked: std::collections::BTreeSet<i64> = store::cleanup_blocked_ids(pool, guild_id)
+        .await?
+        .into_iter()
+        .collect();
+    for id in blocked.clone() {
+        if id == panel.message_id {
+            // The registered panel is managed by the replacement logic
+            // below, never by the blocked list.
+            blocked.remove(&id);
+            continue;
+        }
+        match recheck_blocked_message(transport, panel, id).await? {
+            BlockedOutcome::Deleted => {
+                blocked.remove(&id);
+                cleanup.deleted += 1;
+            }
+            BlockedOutcome::Gone => {
+                blocked.remove(&id);
+            }
+            BlockedOutcome::StillBlocked => {}
+        }
+    }
     let watermark = store::cleanup_watermark(pool, guild_id).await?;
     let mut cursor = boundary;
     // Collect every target before deleting anything: paging is driven by
     // message IDs, and deleting mid-scan could disturb the page sequence.
     let mut targets: Vec<MessageSummary> = Vec::new();
     // A pinned message of this application is never deleted, but it is
-    // still a target once unpinned. While one remains in the scanned
-    // range the watermark must not advance past it, or a later unpin
-    // would leave it permanently out of scan range (#43).
-    let mut pinned_target_remains = false;
+    // still a target once unpinned, so its ID joins the blocked list
+    // instead of holding the watermark back (#63).
+    let mut pinned_targets: Vec<i64> = Vec::new();
     loop {
         let page = transport
             .messages_before(panel.channel_id, cursor, 100)
@@ -330,9 +421,11 @@ pub async fn cleanup_old_bot_messages(
             break;
         };
         let full_page = page.len() >= 100;
-        pinned_target_remains |= page
-            .iter()
-            .any(|message| message.author_id == application_id && message.pinned);
+        pinned_targets.extend(
+            page.iter()
+                .filter(|message| message.author_id == application_id && message.pinned)
+                .map(|message| message.id),
+        );
         targets.extend(deletable_bot_messages(&page, application_id));
         if !full_page || oldest >= cursor || watermark.is_some_and(|mark| oldest <= mark) {
             break;
@@ -340,10 +433,12 @@ pub async fn cleanup_old_bot_messages(
         cursor = oldest;
     }
     // Messages at or below the watermark were handled by an earlier run;
-    // only strictly newer ones can still be targets.
+    // only strictly newer ones can still be targets. Messages that are
+    // still blocked were already rechecked above.
     if let Some(mark) = watermark {
         targets.retain(|message| message.id > mark);
     }
+    targets.retain(|message| !blocked.contains(&message.id));
     let panel_is_old = targets.iter().any(|message| message.id == panel.message_id);
     // The registered panel message is only ever removed by a successful
     // replacement; when replacement fails it stays registered and usable.
@@ -357,10 +452,11 @@ pub async fn cleanup_old_bot_messages(
                 keep_panel_message = true;
                 if !managed.old_deleted {
                     // The old message still exists (at best disabled).
-                    // Count it as an unconfirmed deletion so the watermark
-                    // does not advance and the next cleanup retries it
-                    // as an ordinary target (#43).
+                    // Count it as an unconfirmed deletion and track it
+                    // as blocked, so the next cleanup retries it by ID
+                    // even though the watermark advances (#43, #63).
                     cleanup.failed += 1;
+                    blocked.insert(panel.message_id);
                 }
             }
             Ok(None) => {}
@@ -381,11 +477,66 @@ pub async fn cleanup_old_bot_messages(
         };
         match transport.delete(location).await {
             Ok(()) | Err(TransportError::MissingMessage) => cleanup.deleted += 1,
-            Err(_) => cleanup.failed += 1,
+            Err(_) => {
+                cleanup.failed += 1;
+                blocked.insert(target.id);
+            }
         }
     }
-    if cleanup.failed == 0 && !cleanup.panel_replace_failed && !pinned_target_remains {
+    blocked.extend(pinned_targets);
+    cleanup.blocked = blocked.len();
+    // Persist the blocked list before advancing the watermark: if this
+    // write fails, the watermark stays and the next run rescans the
+    // range, so no blocked message can be lost track of.
+    store::set_cleanup_blocked_ids(pool, guild_id, &blocked.into_iter().collect::<Vec<_>>())
+        .await?;
+    // The watermark advances even when some messages remain blocked —
+    // they are tracked above — except when the panel replacement
+    // itself failed: the registered panel message is below the new
+    // boundary then, and only the scan range brings it back for a
+    // retry (#63).
+    if !cleanup.panel_replace_failed {
         store::set_cleanup_watermark(pool, guild_id, boundary).await?;
     }
     Ok(cleanup)
+}
+
+enum BlockedOutcome {
+    /// Deleted by this recheck.
+    Deleted,
+    /// No longer in the channel (or no longer this application's).
+    Gone,
+    /// Still present and still not deletable (pinned, or deletion
+    /// failed again).
+    StillBlocked,
+}
+
+/// Rechecks one blocked message by ID. The message, if it still
+/// exists, is the newest message below its own ID + 1, so a one-item
+/// history read finds it without scanning the channel.
+async fn recheck_blocked_message(
+    transport: &mut impl Transport,
+    panel: Location,
+    message_id: i64,
+) -> Result<BlockedOutcome, ManagementError> {
+    let page = transport
+        .messages_before(panel.channel_id, message_id + 1, 1)
+        .await?;
+    let Some(message) = page.iter().find(|message| message.id == message_id) else {
+        return Ok(BlockedOutcome::Gone);
+    };
+    if message.author_id != panel.application_id {
+        return Ok(BlockedOutcome::Gone);
+    }
+    if message.pinned {
+        return Ok(BlockedOutcome::StillBlocked);
+    }
+    let location = Location {
+        message_id,
+        ..panel
+    };
+    match transport.delete(location).await {
+        Ok(()) | Err(TransportError::MissingMessage) => Ok(BlockedOutcome::Deleted),
+        Err(_) => Ok(BlockedOutcome::StillBlocked),
+    }
 }

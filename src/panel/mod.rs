@@ -100,6 +100,43 @@ pub fn should_relocate(
         && i64::try_from(message_id).is_ok_and(|id| id > panel.message_id)
 }
 
+/// Startup recovery for the registered panel (#63): re-enables it, or
+/// recreates its message when it is gone. Serialized with the other
+/// panel management operations. Failures are logged and never
+/// propagated, so a broken panel cannot stop the recording process;
+/// `/join` and `/exit` keep working without a panel.
+pub async fn recover_at_startup(
+    ctx: &serenity::Context,
+    database: &sqlx::SqlitePool,
+    guild_id: u64,
+    application_id: u64,
+    panel_management: &tokio::sync::Mutex<()>,
+) {
+    let (Ok(guild), Ok(application)) = (i64::try_from(guild_id), i64::try_from(application_id))
+    else {
+        return;
+    };
+    let _guard = panel_management.lock().await;
+    let mut transport = discord::DiscordTransport(ctx);
+    match manage::recover_registered_panel(database, guild, application, &mut transport).await {
+        Ok(manage::Recovery::NoPanel) | Ok(manage::Recovery::SkippedForeignPanel) => {}
+        Ok(outcome) => {
+            tracing::info!(
+                guild_id,
+                ?outcome,
+                "recovered the registered panel at startup"
+            );
+        }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                guild_id,
+                "failed to recover the registered panel at startup; recording continues, and an administrator can rerun /attendance panel"
+            );
+        }
+    }
+}
+
 /// Runs for every new message. When a message lands below the panel in the
 /// panel channel, the panel is reposted so it stays the bottom message.
 pub async fn handle_message(ctx: &serenity::Context, event: &serenity::FullEvent, data: &Data) {
