@@ -612,6 +612,7 @@ async fn discord_envelope_rejects_wrong_sources_and_component_types() {
         guild_id: 1,
         application_id: 4,
         panel_management: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        panel_state: std::sync::Arc::new(crate::panel::PanelState::new()),
     };
     let decode = |value| {
         serde_json::from_value::<poise::serenity_prelude::ComponentInteraction>(value).unwrap()
@@ -1299,6 +1300,44 @@ async fn cleanup_replaces_an_old_panel_and_keeps_a_working_one() {
             .iter()
             .any(|call| call == &format!("delete:{}", boundary - 10))
     );
+}
+
+#[test]
+fn panel_state_cache_expires_after_its_ttl() {
+    let state = super::PanelState::with_durations(
+        std::time::Duration::from_millis(30),
+        std::time::Duration::from_secs(60),
+    );
+    assert_eq!(state.cached_location(), None);
+    state.remember_location(source());
+    assert_eq!(state.cached_location(), Some(source()));
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    assert_eq!(state.cached_location(), None);
+}
+
+#[test]
+fn panel_state_coalesces_relocations_during_the_cooldown() {
+    let state = super::PanelState::with_durations(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(40),
+    );
+    let trigger = |message_id| super::RelocationTrigger {
+        guild_id: Some(1),
+        channel_id: 2,
+        message_id,
+        author_id: 9,
+    };
+    assert!(state.begin_relocation());
+    assert!(!state.begin_relocation());
+    state.defer_relocation(trigger(10));
+    state.defer_relocation(trigger(12));
+    // Older than the kept trigger: covered by the same move.
+    state.defer_relocation(trigger(11));
+    // Still cooling down: nothing is due yet.
+    assert_eq!(state.take_due_relocation(), None);
+    std::thread::sleep(std::time::Duration::from_millis(55));
+    assert_eq!(state.take_due_relocation(), Some(trigger(12)));
+    assert_eq!(state.take_due_relocation(), None);
 }
 
 struct FakeResponse {

@@ -127,12 +127,15 @@ async fn main() -> anyhow::Result<()> {
                 }
                 let panel_management =
                     std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                let panel_state =
+                    std::sync::Arc::new(discord_attendance_bot::panel::PanelState::new());
                 discord_attendance_bot::panel::recover_at_startup(
                     ctx,
                     &database,
                     guild_id,
                     ready.user.id.get(),
                     &panel_management,
+                    &panel_state,
                 )
                 .await;
                 discord_attendance_bot::panel::housekeeping::spawn_housekeeping(
@@ -142,9 +145,18 @@ async fn main() -> anyhow::Result<()> {
                     ready.user.id.get(),
                     panel_management.clone(),
                 );
+                discord_attendance_bot::panel::spawn_relocation_worker(
+                    ctx.clone(),
+                    database.clone(),
+                    guild_id,
+                    ready.user.id.get(),
+                    panel_management.clone(),
+                    panel_state.clone(),
+                );
                 Ok(Data {
                     database, guild_id, application_id: ready.user.id.get(),
                     panel_management,
+                    panel_state,
                 })
             })
         })
