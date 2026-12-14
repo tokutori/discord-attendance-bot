@@ -77,18 +77,63 @@
 
 ## 更新
 
-1. 新しいソースを取得し、ビルドする。
-2. 実行ファイルを差し替える（稼働中プロセスには影響しない）。
-3. 記録側を再起動し、migration の完了を journal で確認する。
-4. 表示側を再起動する。
+更新は、表示側のみの更新と、記録側／schema の更新に分ける。表示側だけの変更で記録側を再起動してはならない。migration の追加、`attendance-query` の SQL・接続管理の変更、表示側が前提とする台帳・schema の変更を含む場合は記録側／schema の更新として扱う。判断できない場合も記録側／schema の更新として扱う。
 
-```sh
-systemctl restart discord-attendance-core
-journalctl -u discord-attendance-core -n 100 --no-pager
-systemctl restart discord-attendance-view
-```
+実行ファイルの差し替えは、一時名へ配置してから rename する。rename は稼働中プロセスの実行イメージを保持したまま差し替えを原子的に行うため、再起動するサービス以外へ影響しない。
 
-適用済み migration は変更されないため、更新で既存データは保持される。DB 構造の変更は新規 migration として配布される。
+### 表示側のみの更新
+
+記録側は停止も再起動もしない。記録は更新中も継続する。
+
+1. 表示側をビルドし、差し替える。
+
+   ```sh
+   cargo build --release --locked -p attendance-view
+   install -m 0755 target/release/attendance-view /opt/discord-attendance-bot/bin/attendance-view.new
+   mv /opt/discord-attendance-bot/bin/attendance-view.new /opt/discord-attendance-bot/bin/attendance-view
+   ```
+
+2. 記録側の PID を記録してから、表示側だけを再起動する。
+
+   ```sh
+   systemctl show -p MainPID discord-attendance-core
+   systemctl restart discord-attendance-view
+   systemctl show -p MainPID discord-attendance-core
+   journalctl -u discord-attendance-view -n 100 --no-pager
+   ```
+
+3. 記録側の PID が変わっていないこと、表示側が正常起動したこと、パネルまたは記録コマンドで記録が継続できることを確認する。PID が変わっていた場合は、表示側のみの更新として扱えていないため原因を確認する。
+
+### 記録側／schema の更新
+
+1. 更新前にバックアップを取得する（バックアップの項を参照）。この時点の DB schema に対応する `attendance-maintenance` で取得し、検証成功を確認する。
+2. 新しいソースを取得し、記録側・表示側・`attendance-maintenance` をビルドする。
+3. 表示側を停止し、実行ファイルを差し替える。表示側は schema 更新中は起動しない。
+
+   ```sh
+   systemctl stop discord-attendance-view
+   install -m 0755 target/release/discord-attendance-bot /opt/discord-attendance-bot/bin/discord-attendance-bot.new
+   mv /opt/discord-attendance-bot/bin/discord-attendance-bot.new /opt/discord-attendance-bot/bin/discord-attendance-bot
+   install -m 0755 target/release/attendance-maintenance /opt/discord-attendance-bot/bin/attendance-maintenance.new
+   mv /opt/discord-attendance-bot/bin/attendance-maintenance.new /opt/discord-attendance-bot/bin/attendance-maintenance
+   install -m 0755 target/release/attendance-view /opt/discord-attendance-bot/bin/attendance-view.new
+   mv /opt/discord-attendance-bot/bin/attendance-view.new /opt/discord-attendance-bot/bin/attendance-view
+   ```
+
+4. 記録側を再起動し、migration の完了を journal で確認する。
+
+   ```sh
+   systemctl restart discord-attendance-core
+   journalctl -u discord-attendance-core -n 100 --no-pager
+   ```
+
+5. 表示側を起動し、記録と表示の両方を確認する。
+
+   ```sh
+   systemctl start discord-attendance-view
+   ```
+
+migration が失敗した場合は表示側を起動せず、記録側を停止して、更新前バックアップと対応バイナリでリストア／ロールバックの手順に従う。適用済み migration は変更されないため、成功した更新で既存データは保持される。DB 構造の変更は新規 migration として配布される。
 
 ## バックアップ
 
