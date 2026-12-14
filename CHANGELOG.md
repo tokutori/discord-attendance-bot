@@ -3,6 +3,7 @@
 ## Unreleased
 
 - systemd 表示側の OS 権限を読み取り専用に是正した。表示側 unit から `ReadWritePaths` を除去し、データディレクトリ `2750`・DB `0640`・バックアップ保存先 `0700` とすることで、表示側ユーザーによる DB 本体・`-wal`／`-shm`・親ディレクトリへの書き込み・作成・削除・置換を OS が拒否する。WAL 読取に書込権限が必須という従来の説明も訂正した（記録側の `WalAnchor` が `-wal`／`-shm` を維持する）（#75）。
+- systemd バックアップ・復元を `attendance-maintenance` の検証付き backup/verify/restore へ集約した。ファイル名に PID を含めて同秒実行でも世代が置換されず、既存宛先の上書き禁止、schema・台帳・外部キー・整合性検証を保つ。schema の無い DB は失敗し、既存世代は保持される。復元手順も両 Bot 停止・DB/WAL/SHM 一式退避・既存宛先拒否・復元後検証へ改めた。対応バイナリは DB schema と同一リリースのものを使う（#76）。
 - ヘルスチェックスクリプト（`scripts/health-check.sh`）と監視手順書（`docs/monitoring.md`）を追加した。unit の状態、DB／WAL のサイズ、ディスク空き、バックアップの鮮度、自動終了・記録の最終時刻を外部サービスなしで確認できる（#72）。
 - systemd 運用のテンプレート（`deploy/systemd/`）と手順書（`docs/deployment.md`）を追加した。Core／View の unit、バックアップ用 service／timer と安全なバックアップスクリプト、配置・更新・リストア・ロールバック・ログ確認の手順を含む（#71）。 f938d25 (feat(ops): ヘルスチェックスクリプトと監視手順を追加する（#72）)
 

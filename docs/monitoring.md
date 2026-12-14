@@ -71,4 +71,4 @@ ls -lt /var/lib/discord-attendance-bot/backups/ | head
 
 1. `systemctl status` で再起動回数制限（StartLimit）に達していないか確認する。達している場合は `systemctl reset-failed` の前に journal で根本原因を確認する。
 2. ディスク空き容量不足は WAL の肥大化と合わせて確認する。DB 本体より WAL が大きい状態が続く場合は、記録側の再起動で checkpoint が進むかを確認する。
-3. バックアップが古い場合は timer の有効化と `backup.sh` の前提（sqlite3 コマンド）を確認する。
+3. バックアップが古い場合は timer の有効化と、`attendance-maintenance` バイナリの配置・DB schema との対応（docs/deployment.md のバックアップの項）を確認する。

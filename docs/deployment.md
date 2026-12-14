@@ -8,7 +8,7 @@
 
 | 対象 | 配置先（テンプレートの既定） |
 |---|---|
-| 実行ファイル | `/opt/discord-attendance-bot/bin/`（`discord-attendance-bot`、`attendance-view`、`backup.sh`） |
+| 実行ファイル | `/opt/discord-attendance-bot/bin/`（`discord-attendance-bot`、`attendance-view`、`attendance-maintenance`、`backup.sh`） |
 | データ（DB・WAL・バックアップ） | `/var/lib/discord-attendance-bot/` |
 | 環境ファイル | `/etc/discord-attendance-bot/core.env`、`view.env`（mode 0600、所有者 root） |
 | unit | `/etc/systemd/system/discord-attendance-{core,view,backup}.service`、同 `.timer` |
@@ -41,6 +41,7 @@
    cargo build --release --locked
    install -m 0755 target/release/discord-attendance-bot /opt/discord-attendance-bot/bin/
    install -m 0755 target/release/attendance-view /opt/discord-attendance-bot/bin/
+   install -m 0755 target/release/attendance-maintenance /opt/discord-attendance-bot/bin/
    install -m 0755 deploy/backup.sh /opt/discord-attendance-bot/bin/
    ```
 
@@ -92,11 +93,13 @@ systemctl restart discord-attendance-view
 ## バックアップ
 
 - `discord-attendance-backup.timer` が毎日 03:30（ランダム遅延つき）に `backup.sh` を実行する。手動実行は `systemctl start discord-attendance-backup` とする。
-- `backup.sh` は sqlite3 の `.backup` で稼働中 DB の一貫したスナップショットを取得する。稼働中の `.db` ファイルを `cp` で複写してはならない（WAL の内容が欠ける）。
-- 既定の保存先は `/var/lib/discord-attendance-bot/backups/`、保持期間は30日である。環境変数で変更できる（`deploy/backup.sh` の冒頭を参照）。
-- 前提として `sqlite3` コマンドが必要である。
+- `backup.sh` は `attendance-maintenance backup` へ委譲する。稼働中 DB の一貫したスナップショットを `VACUUM INTO` で取得し、schema・migration 台帳・外部キー・整合性を検証してから確定する。既存の宛先は上書きしない。ファイル名は日時と PID を含むため、同じ秒の2回実行でも世代は置換されない。失敗した場合は既存世代を保持したまま非0で終了する。稼働中の `.db` ファイルを `cp` で複写してはならない（WAL の内容が欠ける）。
+- 検証はバイナリ自身の migration と台帳・schema を照合するため、バックアップ・検証・復元には DB の schema と同一リリースの `attendance-maintenance` を使う。旧 schema の DB は対応する旧リリースのバイナリで扱い、復元後に記録側の起動で migration する。schema の無い DB や台帳の壊れた DB は検証で失敗し、バックアップは作成されない。
+- 既定の保存先は `/var/lib/discord-attendance-bot/backups/`（`0700`、表示側からは読めない）、保持期間は30日である。環境変数で変更できる（`deploy/backup.sh` の冒頭を参照）。
 
 ## リストア
+
+復元は `attendance-maintenance restore` の検証付き手順で行う。宛先が既に存在する場合は拒否されるため、稼働中の DB を直接上書きすることはできない。
 
 1. 表示側・記録側の順で両方を停止する。DB ファイルを差し替える間、どちらのプロセスも DB を開いていてはならない。
 
@@ -104,14 +107,25 @@ systemctl restart discord-attendance-view
    systemctl stop discord-attendance-view discord-attendance-core
    ```
 
-2. 現在の DB 一式（`.db`、`.db-wal`、`.db-shm`）を退避する。
-3. バックアップファイルを DB として配置し、所有者とパーミッションを戻す。配置時に対応する `-wal`／`-shm` が存在しないことを確認する。
+2. 現在の DB 一式（`.db`、`.db-wal`、`.db-shm`、ロックファイル）を退避する。退避先に同名ファイルがある場合は上書きせず、別の名前を使う。
+3. バックアップを検証付きで復元する。宛先は存在しないパスを指定する。バックアップの schema に対応するリリースの `attendance-maintenance` を使う（バックアップの項を参照）。
 
    ```sh
-   install -o attendance -g attendance -m 0660 /path/to/attendance-YYYYMMDD-HHMMSS.db /var/lib/discord-attendance-bot/attendance.db
+   sudo -u attendance /opt/discord-attendance-bot/bin/attendance-maintenance restore \
+     /var/lib/discord-attendance-bot/backups/attendance-YYYYMMDD-HHMMSS-PID.db \
+     /var/lib/discord-attendance-bot/attendance.db
    ```
 
-4. 記録側を起動して移行と起動を確認し、次に表示側を起動する。
+   復元前にバックアップ自体が検証され、復元後のコピーも検証される。検証に失敗した場合は宛先は作成されず、退避した現在の DB 一式も変更されない。
+4. 復元した DB の所有者とパーミッションを設定する。バックアップは `0600` で作成され、復元でもその権限が引き継がれるため、この調整をしないと表示側（グループ読み取り）が DB を開けない。バックアップ本体の権限は変更しない。
+
+   ```sh
+   chown attendance:attendance /var/lib/discord-attendance-bot/attendance.db
+   chmod 0640 /var/lib/discord-attendance-bot/attendance.db
+   ```
+
+   あわせて、対応する `-wal`／`-shm` が残っていないことを確認する。残っている場合は退避済みであることを確認してから取り除く。
+5. 記録側を起動して移行と起動を確認し、次に表示側を起動する。
 
 リストアした DB が現行バイナリより古いスキーマの場合、起動時 migration が自動で適用される。新しいスキーマの DB を古いバイナリで開くことはできない（ロールバックの項を参照）。
 
