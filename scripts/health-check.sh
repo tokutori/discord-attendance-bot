@@ -46,12 +46,15 @@ human() { # bytes -> human readable
 
 # --- systemd units ---------------------------------------------------
 if command -v systemctl >/dev/null 2>&1; then
-    for unit in "$CORE_UNIT" "$VIEW_UNIT"; do
+    # Core and view are reported separately: a dead core stops
+    # recording, a dead view only stops presentation.
+    for pair in "core:$CORE_UNIT" "view:$VIEW_UNIT"; do
+        role="${pair%%:*}"; unit="${pair#*:}"
         state="$(systemctl is-active "$unit" 2>/dev/null || true)"
         if [ "$state" = "active" ]; then
-            ok "unit $unit is active"
+            ok "$role unit $unit is active"
         else
-            ng "unit $unit is $state"
+            ng "$role unit $unit is $state"
         fi
     done
     timer_state="$(systemctl is-active "$BACKUP_TIMER" 2>/dev/null || true)"
@@ -105,26 +108,51 @@ else
     warn "no backup found in $BACKUP_DIR"
 fi
 
-# --- database contents (read-only, optional) ---------------------------
-if [ -f "$DB_PATH" ] && command -v sqlite3 >/dev/null 2>&1; then
-    # mode=ro: this script never writes to the database.
-    last_auto_end="$(sqlite3 "file:$DB_PATH?mode=ro" \
-        "SELECT COALESCE(MAX(applied_at), 0) FROM attendance_auto_end_events;" 2>/dev/null || echo 0)"
-    if [ "$last_auto_end" != "0" ]; then
-        info "last auto-end applied at (unix): $last_auto_end"
-    else
-        info "no auto-end event recorded yet"
+# --- database contents (read-only) ------------------------------------
+# A failed query is NG, never disguised as an empty result: a
+# corrupt or schema-less database must not look like "no records
+# yet". Missing sqlite3 only skips these checks (WARN), and a
+# missing database file was already reported NG above.
+# Sets QUERY_OUT on success. Not called in a command substitution,
+# so that ng can set the script-wide NG flag.
+query() { # label, sql
+    label="$1"; sql="$2"
+    QUERY_OUT="$(sqlite3 "file:$DB_PATH?mode=ro" "$sql" 2>&1)"
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        ng "database query failed ($label): $QUERY_OUT"
+        return 1
     fi
-    last_record="$(sqlite3 "file:$DB_PATH?mode=ro" \
-        "SELECT COALESCE(MAX(updated_at), 0) FROM attendance_sessions;" 2>/dev/null || echo 0)"
-    if [ "$last_record" != "0" ]; then
-        info "last session update at (unix): $last_record"
-    fi
-    open_count="$(sqlite3 "file:$DB_PATH?mode=ro" \
-        "SELECT COUNT(*) FROM attendance_sessions WHERE ended_at IS NULL AND deleted_at IS NULL;" 2>/dev/null || echo '?')"
-    info "currently open sessions: $open_count"
+}
+
+if [ ! -f "$DB_PATH" ]; then
+    warn "database contents not checked: database missing"
+elif ! command -v sqlite3 >/dev/null 2>&1; then
+    warn "sqlite3 not available; database content checks skipped"
 else
-    warn "sqlite3 not available or database missing; content checks skipped"
+    if query "last auto-end" \
+        "SELECT COALESCE(MAX(applied_at), 0) FROM attendance_auto_end_events;"; then
+        last_auto_end="$QUERY_OUT"
+        if [ "$last_auto_end" != "0" ]; then
+            info "last auto-end applied at (unix): $last_auto_end"
+        else
+            info "no auto-end event recorded yet"
+        fi
+    fi
+    if query "last session update" \
+        "SELECT COALESCE(MAX(updated_at), 0) FROM attendance_sessions;"; then
+        last_record="$QUERY_OUT"
+        if [ "$last_record" != "0" ]; then
+            info "last session update at (unix): $last_record"
+        else
+            info "no session recorded yet"
+        fi
+    fi
+    if query "open sessions" \
+        "SELECT COUNT(*) FROM attendance_sessions WHERE ended_at IS NULL AND deleted_at IS NULL;"; then
+        open_count="$QUERY_OUT"
+        info "currently open sessions: $open_count"
+    fi
 fi
 
 exit "$NG"
