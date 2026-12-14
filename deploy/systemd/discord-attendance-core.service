@@ -24,6 +24,11 @@ StartLimitBurst=5
 Type=simple
 User=attendance
 Group=attendance
+# Database files are created 0640 (group read for the view, no
+# world access) and directories 0750. The data directory itself is
+# setgid 2750 so new files inherit group attendance; see
+# docs/deployment.md.
+UMask=0027
 # Secrets (bot token, ...) live only in this file, mode 0600, owned
 # by root. Never put them in the unit itself.
 EnvironmentFile=/etc/discord-attendance-bot/core.env
