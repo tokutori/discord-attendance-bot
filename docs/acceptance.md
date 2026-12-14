@@ -13,6 +13,7 @@
 - [ ] 記録側の `/join`・`/exit`・再開と、表示側の `/attendanceview` が登録され、表示側再登録後も記録コマンドが維持される。
 - [ ] `docker compose --profile view stop view` の間も記録でき、`docker compose --profile view start view` 後の履歴に停止中の記録が現れる。記録側コンテナを再起動していない。
 - [ ] `docker compose --profile view build view`、`docker compose --profile view up -d --no-deps view` による表示側だけの更新中も記録できる。
+- [ ] systemd 運用で表示側のみを更新したとき、記録側の MainPID が変わらず、更新中も記録できる（docs/deployment.md の表示側のみの更新）。
 - [ ] 自動終了を使う運用では、表示側停止中も日付変更時（または起動時）の処理で所定の自動終了時刻が記録される。
 
 - [ ] Guildを切り替えた後、旧Guildの記録・プロフィール・表示・exportコマンドが拒否され、現在のDBが変わらない。
