@@ -21,13 +21,25 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-# A separate user from the core. The view opens the database
-# read-only, but a WAL reader still needs write access to the shared
-# -shm/-wal files, so this user belongs to the data directory's group
-# and the directory is group-writable (mode 2770). It never needs
-# write access to the database file itself beyond SQLite's locking.
+# A separate user from the core. The view only ever reads: it opens
+# the database read-only (SQLx read_only + query_only), and the OS
+# permissions deny writes as well. The data directory is mode 2750
+# and the database files are 0640, so group attendance grants read
+# access only; this unit deliberately has no ReadWritePaths, so
+# ProtectSystem=strict also mounts the data directory read-only in
+# this service's mount namespace. Writing, creating, deleting or
+# replacing the database, its -wal/-shm files, or anything else in
+# the data directory is refused by the OS, not just by SQLite.
+#
+# A read-only WAL reader does not need write access as long as the
+# -wal/-shm files already exist and are readable: the core keeps
+# them alive with its WalAnchor connection, and the reader uses the
+# existing wal-index read-only. Live commits by the core stay
+# visible. immutable is not used, because it would disable live
+# update detection.
 User=attendance-view
 Group=attendance
+UMask=0027
 EnvironmentFile=/etc/discord-attendance-bot/view.env
 WorkingDirectory=/var/lib/discord-attendance-bot
 ExecStart=/opt/discord-attendance-bot/bin/attendance-view
@@ -40,7 +52,9 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/discord-attendance-bot
+# No ReadWritePaths: the whole filesystem hierarchy, including the
+# data directory, stays read-only for this service. PrivateTmp
+# still provides a writable /tmp.
 
 [Install]
 WantedBy=multi-user.target

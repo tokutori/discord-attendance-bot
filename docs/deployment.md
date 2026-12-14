@@ -15,8 +15,10 @@
 
 ユーザーと権限の分離は次のとおりとする。
 
-- 記録側はユーザー `attendance` で実行し、データディレクトリの所有者とする。
-- 表示側は別ユーザー `attendance-view` で実行する。DB は読み取り専用で開くが、WAL の読み取りには `-shm`／`-wal` への書き込みが必要であるため、データディレクトリはグループ `attendance` の共有とし、パーミッションは `2770`（グループ書き込み可）とする。DB ファイル自体は `0660` とする。
+- 記録側はユーザー `attendance` で実行し、データディレクトリの所有者とする。unit の `UMask=0027` により、DB・`-wal`・`-shm`・ロックファイルは `0640` で作成される。
+- 表示側は別ユーザー `attendance-view` で実行し、グループ `attendance` による読み取りだけを許可する。データディレクトリは `2750`（setgid、グループは読み取りと実行のみ）とし、表示側 unit には `ReadWritePaths` を付けない。`ProtectSystem=strict` により表示側の mount namespace ではデータディレクトリ自体が読み取り専用になる。したがって表示側の OS 権限では、DB 本体・`-wal`／`-shm`・親ディレクトリへの書き込み・新規作成・削除・置換がすべて拒否される。SQLx の readonly だけに依存しない。
+- WAL の読み取りに書き込み権限は不要である。記録側が `WalAnchor` 接続で `-wal`／`-shm` を維持し、表示側は既存の wal-index を読み取り専用で使う。記録側の新規 commit は表示側から見える。`immutable` は live 更新検知を無効化するため使わない。
+- バックアップ保存先（既定はデータディレクトリ配下の `backups/`）は `0700` とし、表示側からは読めないようにする。
 - 環境ファイルは各プロセスの OS ユーザーからも読めないよう root 所有・0600 とし、systemd が root 権限で読み取ってプロセスへ渡す。
 
 ## 初期配置
@@ -27,7 +29,8 @@
    useradd --system --home /var/lib/discord-attendance-bot attendance
    useradd --system --home /nonexistent attendance-view
    usermod -aG attendance attendance-view
-   install -d -o attendance -g attendance -m 2770 /var/lib/discord-attendance-bot
+   install -d -o attendance -g attendance -m 2750 /var/lib/discord-attendance-bot
+   install -d -o attendance -g attendance -m 0700 /var/lib/discord-attendance-bot/backups
    install -d -o root -g root -m 0755 /opt/discord-attendance-bot/bin
    install -d -o root -g root -m 0700 /etc/discord-attendance-bot
    ```
