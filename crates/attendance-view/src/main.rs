@@ -64,7 +64,13 @@ async fn main() -> anyhow::Result<()> {
                         status,
                     );
                 }
-                Ok(Data { database, guild_id })
+                Ok(Data {
+                    database,
+                    guild_id,
+                    export_control: std::sync::Arc::new(
+                        attendance_view::export_control::ExportControl::new(),
+                    ),
+                })
             })
         })
         .build();

@@ -28,6 +28,9 @@ poise = { version = "0.6.2", default-features = false, features = ["cache", "chr
 # Poiseの既定rustls backendではなく、Serenityへ安全なTLS backendを明示的に供給する。
 serenity = { version = "0.12.5", default-features = false, features = ["native_tls_backend"] }
 serde = { version = "1.0", features = ["derive"] }
+# Already in the tree through sqlx; used directly to recognize the
+# known folded 0001 variants by their migration checksum (#59).
+sha2 = "0.11"
 serde_json = "1.0"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 # SQLx 0.9 permits a compatible libsqlite3-sys range. Pin the bundled SQLite
@@ -59,6 +62,7 @@ chrono.workspace = true
 dotenvy.workspace = true
 poise.workspace = true
 serenity.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

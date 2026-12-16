@@ -1,0 +1,60 @@
+# Read-only side (View) of the Discord attendance bot.
+#
+# Template: see discord-attendance-core.service and
+# docs/deployment.md for installation.
+#
+# Ordering notes:
+# - After= the core service, so on boot the view starts after the
+#   core has begun (the core performs schema migration first; the
+#   view refuses to open an unmigrated database and is restarted by
+#   systemd if it raced the migration).
+# - There is deliberately no Requires=/Wants= on the core and none
+#   from the core to this unit: stopping or crashing the view must
+#   never affect recording, and vice versa.
+
+[Unit]
+Description=Discord attendance bot (read-only view)
+After=network-online.target discord-attendance-core.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# A separate user from the core. The view only ever reads: it opens
+# the database read-only (SQLx read_only + query_only), and the OS
+# permissions deny writes as well. The data directory is mode 2750
+# and the database files are 0640, so group attendance grants read
+# access only; this unit deliberately has no ReadWritePaths, so
+# ProtectSystem=strict also mounts the data directory read-only in
+# this service's mount namespace. Writing, creating, deleting or
+# replacing the database, its -wal/-shm files, or anything else in
+# the data directory is refused by the OS, not just by SQLite.
+#
+# A read-only WAL reader does not need write access as long as the
+# -wal/-shm files already exist and are readable: the core keeps
+# them alive with its WalAnchor connection, and the reader uses the
+# existing wal-index read-only. Live commits by the core stay
+# visible. immutable is not used, because it would disable live
+# update detection.
+User=attendance-view
+Group=attendance
+UMask=0027
+EnvironmentFile=/etc/discord-attendance-bot/view.env
+WorkingDirectory=/var/lib/discord-attendance-bot
+ExecStart=/opt/discord-attendance-bot/bin/attendance-view
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# No ReadWritePaths: the whole filesystem hierarchy, including the
+# data directory, stays read-only for this service. PrivateTmp
+# still provides a writable /tmp.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+# One-shot database backup; normally started by
+# discord-attendance-backup.timer. See docs/deployment.md.
+
+[Unit]
+Description=Backup the Discord attendance bot database
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=attendance
+Group=attendance
+ExecStart=/opt/discord-attendance-bot/bin/backup.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/discord-attendance-bot

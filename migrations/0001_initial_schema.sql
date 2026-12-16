@@ -177,16 +177,12 @@ CREATE TABLE attendance_user_profiles (
     guild_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
     generation INTEGER,
-    school_year INTEGER,
-    department_course TEXT,
     real_name TEXT,
     role TEXT,
     name_reading TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (guild_id, user_id),
-    CHECK (school_year IS NULL OR school_year BETWEEN 1 AND 12),
-    CHECK (department_course IS NULL OR length(department_course) BETWEEN 1 AND 100),
     CHECK (real_name IS NULL OR length(real_name) BETWEEN 1 AND 100),
     CHECK (role IS NULL OR length(role) BETWEEN 1 AND 100),
     CHECK (name_reading IS NULL OR length(name_reading) BETWEEN 1 AND 100)
@@ -199,10 +195,7 @@ CREATE TABLE attendance_panels (
     guild_id INTEGER PRIMARY KEY,
     channel_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
-    application_id INTEGER NOT NULL,
-    -- Snowflake boundary up to which the daily cleanup has fully scanned
-    -- the channel; the next cleanup only scans newer history (#43).
-    cleanup_watermark INTEGER
+    application_id INTEGER NOT NULL
 );
 
 -- No session FK: deleting a session must never enable replay of an old click.

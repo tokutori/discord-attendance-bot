@@ -50,6 +50,7 @@ pub async fn panel(ctx: Context<'_>) -> Result<(), Error> {
         &mut transport,
     )
     .await?;
+    ctx.data().panel_state.remember_location(result.location);
     let mut message = if result.enabled {
         format!(
             "活動記録パネルを設置・更新した。\nhttps://discord.com/channels/{}/{}/{}",
@@ -100,6 +101,157 @@ pub fn should_relocate(
         && i64::try_from(message_id).is_ok_and(|id| id > panel.message_id)
 }
 
+/// Startup recovery for the registered panel (#63): re-enables it, or
+/// recreates its message when it is gone. Serialized with the other
+/// panel management operations. Failures are logged and never
+/// propagated, so a broken panel cannot stop the recording process;
+/// `/join` and `/exit` keep working without a panel.
+pub async fn recover_at_startup(
+    ctx: &serenity::Context,
+    database: &sqlx::SqlitePool,
+    guild_id: u64,
+    application_id: u64,
+    panel_management: &tokio::sync::Mutex<()>,
+    panel_state: &PanelState,
+) {
+    let (Ok(guild), Ok(application)) = (i64::try_from(guild_id), i64::try_from(application_id))
+    else {
+        return;
+    };
+    let _guard = panel_management.lock().await;
+    let mut transport = discord::DiscordTransport(ctx);
+    match manage::recover_registered_panel(database, guild, application, &mut transport).await {
+        Ok(manage::Recovery::NoPanel) | Ok(manage::Recovery::SkippedForeignPanel) => {}
+        Ok(outcome) => {
+            match outcome {
+                manage::Recovery::Reenabled(location)
+                | manage::Recovery::Recreated(location)
+                | manage::Recovery::StillDisabled(location) => {
+                    panel_state.remember_location(location);
+                }
+                manage::Recovery::NoPanel | manage::Recovery::SkippedForeignPanel => {}
+            }
+            tracing::info!(
+                guild_id,
+                ?outcome,
+                "recovered the registered panel at startup"
+            );
+        }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                guild_id,
+                "failed to recover the registered panel at startup; recording continues, and an administrator can rerun /attendance panel"
+            );
+        }
+    }
+}
+
+/// How long a cached panel location stays usable. The cache is only a
+/// pre-filter for the per-message check: the authoritative location is
+/// re-read from SQLite under the management lock before any move, so a
+/// stale entry can cause at most a redundant check, never a wrong move.
+const LOCATION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+/// Minimum interval between two panel relocations. Triggers arriving
+/// during the cooldown are coalesced into a single deferred move.
+const RELOCATION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A message that landed below the panel and may require a relocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelocationTrigger {
+    pub guild_id: Option<u64>,
+    pub channel_id: u64,
+    pub message_id: u64,
+    pub author_id: u64,
+}
+
+/// In-memory panel state shared by the message handler, the panel
+/// command, startup recovery, and the relocation worker (#65).
+///
+/// Two jobs: cache the registered panel's location so MessageCreate
+/// does not query SQLite for every message, and coalesce relocation
+/// requests during a cooldown so a burst of messages below the panel
+/// causes one repost instead of one per message (each repost costs
+/// several Discord API calls).
+pub struct PanelState {
+    location: std::sync::RwLock<Option<(store::Location, std::time::Instant)>>,
+    last_relocation: std::sync::Mutex<Option<std::time::Instant>>,
+    pending: std::sync::Mutex<Option<RelocationTrigger>>,
+    cache_ttl: std::time::Duration,
+    cooldown: std::time::Duration,
+}
+
+impl PanelState {
+    pub fn new() -> Self {
+        Self::with_durations(LOCATION_CACHE_TTL, RELOCATION_COOLDOWN)
+    }
+
+    fn with_durations(cache_ttl: std::time::Duration, cooldown: std::time::Duration) -> Self {
+        Self {
+            location: std::sync::RwLock::new(None),
+            last_relocation: std::sync::Mutex::new(None),
+            pending: std::sync::Mutex::new(None),
+            cache_ttl,
+            cooldown,
+        }
+    }
+
+    /// The cached location, if one was stored within the TTL.
+    pub fn cached_location(&self) -> Option<store::Location> {
+        let entry = self.location.read().ok()?;
+        let (location, stored_at) = (*entry)?;
+        (stored_at.elapsed() < self.cache_ttl).then_some(location)
+    }
+
+    pub fn remember_location(&self, location: store::Location) {
+        if let Ok(mut entry) = self.location.write() {
+            *entry = Some((location, std::time::Instant::now()));
+        }
+    }
+
+    /// Whether a relocation may start now. Starting one is recorded
+    /// immediately, so a failing relocation also cools down instead of
+    /// being retried by every following message.
+    fn begin_relocation(&self) -> bool {
+        let Ok(mut last) = self.last_relocation.lock() else {
+            return false;
+        };
+        if last.is_some_and(|at| at.elapsed() < self.cooldown) {
+            return false;
+        }
+        *last = Some(std::time::Instant::now());
+        true
+    }
+
+    /// Keeps a trigger for the relocation worker, retaining only the
+    /// newest message: older triggers are covered by the same move.
+    fn defer_relocation(&self, trigger: RelocationTrigger) {
+        if let Ok(mut pending) = self.pending.lock() {
+            let keep_newer = pending
+                .as_ref()
+                .is_some_and(|kept| kept.message_id > trigger.message_id);
+            if !keep_newer {
+                *pending = Some(trigger);
+            }
+        }
+    }
+
+    /// Takes the deferred trigger once the cooldown has elapsed and
+    /// records the relocation as started.
+    fn take_due_relocation(&self) -> Option<RelocationTrigger> {
+        if !self.begin_relocation() {
+            return None;
+        }
+        self.pending.lock().ok()?.take()
+    }
+}
+
+impl Default for PanelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Runs for every new message. When a message lands below the panel in the
 /// panel channel, the panel is reposted so it stays the bottom message.
 pub async fn handle_message(ctx: &serenity::Context, event: &serenity::FullEvent, data: &Data) {
@@ -109,52 +261,137 @@ pub async fn handle_message(ctx: &serenity::Context, event: &serenity::FullEvent
     let Ok(guild) = i64::try_from(data.guild_id) else {
         return;
     };
-    let Ok(Some(panel)) = store::location(&data.database, guild).await else {
+    let panel = match data.panel_state.cached_location() {
+        Some(location) => Some(location),
+        None => match store::location(&data.database, guild).await {
+            Ok(location) => {
+                if let Some(location) = location {
+                    data.panel_state.remember_location(location);
+                }
+                location
+            }
+            Err(_) => return,
+        },
+    };
+    let Some(panel) = panel else {
         return;
+    };
+    let trigger = RelocationTrigger {
+        guild_id: new_message.guild_id.map(|id| id.get()),
+        channel_id: new_message.channel_id.get(),
+        message_id: new_message.id.get(),
+        author_id: new_message.author.id.get(),
     };
     if !should_relocate(
         panel,
-        new_message.guild_id.map(|id| id.get()),
-        new_message.channel_id.get(),
-        new_message.id.get(),
-        new_message.author.id.get(),
+        trigger.guild_id,
+        trigger.channel_id,
+        trigger.message_id,
+        trigger.author_id,
         data.guild_id,
         data.application_id,
     ) {
         return;
     }
-    let _guard = data.panel_management.lock().await;
-    // Re-read under the lock: a relocation or reinstallation may already
-    // have moved the panel past this trigger message.
-    let Ok(Some(panel)) = store::location(&data.database, guild).await else {
+    if !data.panel_state.begin_relocation() {
+        data.panel_state.defer_relocation(trigger);
         return;
-    };
-    if !should_relocate(
-        panel,
-        new_message.guild_id.map(|id| id.get()),
-        new_message.channel_id.get(),
-        new_message.id.get(),
-        new_message.author.id.get(),
+    }
+    relocate_now(
+        ctx,
+        &data.database,
         data.guild_id,
         data.application_id,
+        &data.panel_management,
+        &data.panel_state,
+        trigger,
+    )
+    .await;
+}
+
+/// Performs one relocation for `trigger`, serialized with the other
+/// panel management operations. The location is re-read under the
+/// lock: a relocation or reinstallation may already have moved the
+/// panel past this trigger message.
+async fn relocate_now(
+    ctx: &serenity::Context,
+    database: &sqlx::SqlitePool,
+    guild_id: u64,
+    application_id: u64,
+    panel_management: &tokio::sync::Mutex<()>,
+    panel_state: &PanelState,
+    trigger: RelocationTrigger,
+) {
+    let Ok(guild) = i64::try_from(guild_id) else {
+        return;
+    };
+    let _guard = panel_management.lock().await;
+    let Ok(Some(panel)) = store::location(database, guild).await else {
+        return;
+    };
+    panel_state.remember_location(panel);
+    if !should_relocate(
+        panel,
+        trigger.guild_id,
+        trigger.channel_id,
+        trigger.message_id,
+        trigger.author_id,
+        guild_id,
+        application_id,
     ) {
         return;
     }
     let mut transport = discord::DiscordTransport(ctx);
-    match manage::relocate(&data.database, guild, &mut transport).await {
-        Ok(Some(managed)) if !managed.enabled || !managed.old_disabled => {
-            tracing::warn!(
-                guild_id = data.guild_id,
-                enabled = managed.enabled,
-                old_disabled = managed.old_disabled,
-                "panel moved to the bottom but cleanup of the old panel was incomplete"
-            );
+    match manage::relocate(database, guild, &mut transport).await {
+        Ok(Some(managed)) => {
+            panel_state.remember_location(managed.location);
+            if !managed.enabled || !managed.old_disabled {
+                tracing::warn!(
+                    guild_id,
+                    enabled = managed.enabled,
+                    old_disabled = managed.old_disabled,
+                    "panel moved to the bottom but cleanup of the old panel was incomplete"
+                );
+            }
         }
-        Ok(_) => {}
+        Ok(None) => {}
         Err(error) => {
-            tracing::error!(%error, guild_id = data.guild_id, "failed to move the panel to the bottom");
+            tracing::error!(%error, guild_id, "failed to move the panel to the bottom");
         }
     }
+}
+
+/// Spawns the worker that executes relocations deferred during the
+/// cooldown (#65). Ticks once a second; a deferred trigger is executed
+/// at most once per cooldown.
+pub fn spawn_relocation_worker(
+    ctx: serenity::Context,
+    database: sqlx::SqlitePool,
+    guild_id: u64,
+    application_id: u64,
+    panel_management: std::sync::Arc<tokio::sync::Mutex<()>>,
+    panel_state: std::sync::Arc<PanelState>,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let Some(trigger) = panel_state.take_due_relocation() else {
+                continue;
+            };
+            relocate_now(
+                &ctx,
+                &database,
+                guild_id,
+                application_id,
+                &panel_management,
+                &panel_state,
+                trigger,
+            )
+            .await;
+        }
+    });
 }
 
 /// Runs for every component interaction, including messages posted before restart.

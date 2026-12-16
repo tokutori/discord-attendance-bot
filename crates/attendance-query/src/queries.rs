@@ -89,3 +89,28 @@ pub async fn peek_auto_end_notice(
 ) -> Result<Option<AutoEndNotice>, sqlx::Error> {
     sql::peek_auto_end_notice(&database.pool, guild_id, user_id).await
 }
+
+/// Everything one monthly export needs.
+pub struct ExportData {
+    pub sessions: Vec<AttendanceSession>,
+    pub profiles: Vec<UserProfile>,
+}
+
+/// Reads the export inputs inside a single read transaction, so the
+/// sessions and the profiles come from the same database snapshot
+/// even while the recording process keeps writing (#67). WAL snapshot
+/// isolation provides the consistent view; the transaction ends when
+/// this function returns, before any report generation or upload
+/// happens, and it never blocks the writer.
+pub async fn export_snapshot(
+    database: &ReadDatabase,
+    guild_id: i64,
+    range_start: i64,
+    range_end: i64,
+) -> Result<ExportData, sqlx::Error> {
+    let mut tx = database.pool.begin().await?;
+    let sessions = sql::overlapping_for_export(&mut *tx, guild_id, range_start, range_end).await?;
+    let profiles = sql::user_profiles_for_export(&mut *tx, guild_id).await?;
+    tx.commit().await?;
+    Ok(ExportData { sessions, profiles })
+}

@@ -128,6 +128,40 @@ pub async fn set_cleanup_watermark(
     Ok(())
 }
 
+/// The messages cleanup could not finish with (pinned, or deletion
+/// failed), tracked by ID so the watermark can advance past them.
+/// Stored as a JSON array in `cleanup_blocked_ids` (migration 0003).
+pub async fn cleanup_blocked_ids(
+    pool: &SqlitePool,
+    guild_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT cleanup_blocked_ids FROM attendance_panels WHERE guild_id = ?")
+            .bind(guild_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((json,)) = row else {
+        return Ok(Vec::new());
+    };
+    // A value this application did not write must not break cleanup;
+    // treat an unparseable list as empty and let the run rewrite it.
+    Ok(serde_json::from_str(&json).unwrap_or_default())
+}
+
+pub async fn set_cleanup_blocked_ids(
+    pool: &SqlitePool,
+    guild_id: i64,
+    ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    let json = serde_json::to_string(ids).expect("a Vec<i64> always serializes");
+    sqlx::query("UPDATE attendance_panels SET cleanup_blocked_ids = ? WHERE guild_id = ?")
+        .bind(json)
+        .bind(guild_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Called only after Discord has created a disabled message. No HTTP in this tx.
 pub async fn register(pool: &SqlitePool, location: Location) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO attendance_panels (guild_id,channel_id,message_id,application_id) VALUES (?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id,message_id=excluded.message_id,application_id=excluded.application_id")

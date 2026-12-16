@@ -57,6 +57,7 @@ pub async fn cleanup_once(
         Ok(cleanup)
             if cleanup.deleted > 0
                 || cleanup.failed > 0
+                || cleanup.blocked > 0
                 || cleanup.panel_replaced
                 || cleanup.panel_replace_failed =>
         {
@@ -64,6 +65,7 @@ pub async fn cleanup_once(
                 guild_id,
                 deleted = cleanup.deleted,
                 failed = cleanup.failed,
+                blocked = cleanup.blocked,
                 panel_replaced = cleanup.panel_replaced,
                 panel_replace_failed = cleanup.panel_replace_failed,
                 "cleaned previous-day bot messages from the panel channel"
