@@ -87,7 +87,7 @@ pub fn help_embed(display_name: &str) -> serenity::CreateEmbed {
         .description(format!(
             "活動時間を記録・確認・修正するためのコマンド一覧。\n時刻の入力と表示は {timezone}。通常の応答は本人にだけ表示される。\n月次ファイル出力は `/attendanceexport help` を参照。"
         ))
-        .field("共用ボタン", "join・exit ボタンで本人の活動を現在時刻で記録できる。管理者は `/attendance panel` で実行チャンネルへ設置する。", false)
+        .field("共用ボタン", "join・exit ボタンで本人の活動を現在時刻で記録できる。管理者は `/attendance panel` で実行チャンネルへ設置する。毎日0時（表示タイムゾーン）に、Bot 自身の前日以前のメッセージをパネルチャンネルから削除し、パネルを最下部へ再設置する。ピン留めと他人のメッセージは削除しない。", false)
         .field(
             "▶ 日常の操作コマンド",
             "`/attendance start [at] [note]` / `/join [at] [note]`\n活動を開始する。`at` は `HH:MM`（省略時は現在時刻）。\n\n`/attendance end [at] [note]` / `/exit [at] [note]`\n活動を終了する。\n\n`/attendance continue`\n直近の終了済み記録を活動中へ戻す。",
