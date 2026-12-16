@@ -119,7 +119,7 @@ pub fn export_help_embed() -> serenity::CreateEmbed {
         .description("月単位の活動時間を、Discord表示名あり・氏名のみのCSV/PDF/Excel（計10ファイル）で出力する。month は必須。通常は preview で本人だけに送信する。")
         .field(
             "使い方",
-            "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [department_course] [real_name] [role] [name_reading]`\n代・学年・学科・コース・氏名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport importprofiles file:<CSV>`\n管理者が名前・Discord ID・学年のCSVを一括登録する。\n\n`/attendanceexport clearuserconfig`\n代・学年・学科・コース・氏名・役割・名前の読みをすべて解除する。\n\n`/attendanceexport help`\nこのヘルプを表示する。",
+            "`/attendanceview export month:YYYY-MM [mode:preview|publish] [confirm_public]`\n月次帳票を出力する。publishでは confirm_public:true が必須。\n\n`/attendanceexport userconfig [generation] [school_year] [department_course] [real_name] [role] [name_reading]`\n代・学年・学科・コース・氏名・役割と名簿用の読みを設定する。全項目を省略すると現在値を表示する。\n\n`/attendanceexport importprofiles file:<CSV>`\nサーバー管理権限を持つ管理者が、UTF-8のCSVで氏名・学年・学科・コースを一括登録する。1行目のヘッダは `名前,Discord ID,学年`（任意で `学科・コース` 列を追加可）、学年は1〜12の整数、ファイル上限は1 MB。不正な行は登録されず行番号付きで報告され、正しい行だけが登録される。既存の代・役割・名前の読みは保持される。\n\n`/attendanceexport clearuserconfig`\n代・学年・学科・コース・氏名・役割・名前の読みをすべて解除する。\n\n`/attendanceexport help`\nこのヘルプを表示する。",
             false,
         )
         .field(
@@ -129,7 +129,7 @@ pub fn export_help_embed() -> serenity::CreateEmbed {
         )
         .field(
             "preview / publish",
-            "`preview`（既定）: 実行者だけに表示する。\n`publish`: サーバー全員が見られるメッセージとして送信する。confirm_public:true の明示確認が必要。\n\n全員分の氏名と活動時間を扱うため、exportの実行には「サーバー管理」権限が必要。",
+            "`preview`（既定）: 実行者だけに表示する。\n`publish`: サーバー全員が見られるメッセージとして送信する。confirm_public:true の明示確認が必要。\n\n全員分の氏名と活動時間を扱うため、exportの実行には「サーバー管理」権限が必要。\n同時実行は全体で2件まで（同一ユーザーは1件まで）であり、上限に達している場合は拒否されるため、完了を待って再実行する。",
             false,
         )
         .field(
